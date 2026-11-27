@@ -1,0 +1,1801 @@
+/* ==========================================================================
+   GoatCounter Hub — painel multi-sites para a API do GoatCounter (/api/v0)
+
+   Como funciona:
+   1. A pessoa entra com o site principal da conta + um token da API.
+   2. /api/v0/sites no site principal lista TODOS os sites da conta. Isso é refeito
+      a cada atualização, então sites novos aparecem sozinhos (com aviso).
+   3. Para cada site: /stats/total (período e período anterior), /stats/hits (paginado)
+      e, depois, os detalhamentos (telas, sistemas, navegadores, países, origens, campanhas).
+   4. Tudo passa por uma fila de ~3,5 req/s (limite da API: 4 req/s) e fica em cache local.
+
+   Fatos verificados na API (2026-11-27):
+   - Um token de usuário lê todos os sites da conta; o site é escolhido pelo subdomínio.
+   - /sites num site filho devolve só ele mesmo; no site principal devolve todos.
+   - CORS liberado (Access-Control-Allow-Origin: *), então o navegador chama a API direto.
+   - "total" de /stats/total inclui eventos; visitas = total - total_events.
+   - Paginação de /stats/hits: exclude_paths=<ids separados por vírgula> enquanto more=true.
+   ========================================================================== */
+(() => {
+  'use strict';
+
+  const APP_VERSION = '2.1.0';
+  const THEMES = [
+    { id: 'meia-noite', label: 'Tema: Meia-noite' },
+    { id: 'grafite', label: 'Tema: Grafite' },
+    { id: 'claro', label: 'Tema: Claro' },
+    { id: 'papel', label: 'Tema: Papel' },
+  ];
+  const THEME_COLOR = { 'meia-noite': '#0b1120', grafite: '#0b0b0b', claro: '#f3f5f8', papel: '#efe9dd' };
+  const KEY = {
+    token: 'gch_token',
+    base: 'gch_base',
+    theme: 'gch_theme',
+    prefs: 'gch_prefs',
+    known: 'gch_known_sites',
+    sitePrefs: 'gch_site_prefs',
+    sitesCache: 'gch_sites_cache',
+    cache: 'gch_cache',
+  };
+  const CACHE_TTL_MS = 10 * 60 * 1000;
+  const MAX_HIT_PAGES = 5; // até 500 rotas/eventos por site
+  const SERIES_SLOTS = 8;
+  const BREAKDOWNS = ['sizes', 'systems', 'browsers', 'locations', 'toprefs', 'campaigns'];
+  const WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+  const HEAT_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Seg → Dom
+  const SIZE_LABELS = {
+    phone: 'Celular', largephone: 'Celular grande', tablet: 'Tablet',
+    desktop: 'Computador', desktophd: 'Computador (tela grande)', unknown: 'Desconhecido',
+  };
+
+  /* ------------------------------------------------------------------------
+     Utilitários
+     ------------------------------------------------------------------------ */
+  const $ = (id) => document.getElementById(id);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nf = new Intl.NumberFormat('pt-BR');
+  const fmt = (n) => nf.format(Math.round(Number(n) || 0));
+  const pctFmt = (v, d = 1) => `${(Number(v) || 0).toFixed(d).replace('.', ',')}%`;
+  const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ESC[c]);
+
+  function readJSON(storage, key, fallback) {
+    try {
+      const raw = storage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function writeJSON(storage, key, value) {
+    try {
+      storage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function debounce(fn, ms) {
+    let t;
+    return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  }
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dayKey = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const fromKey = (k) => new Date(`${k}T12:00:00`);
+  const shortDate = (k) => { const d = fromKey(k); return `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}`; };
+  const longDate = (k) => { const d = fromKey(k); return `${WEEKDAYS[d.getDay()]}, ${shortDate(k)}/${d.getFullYear()}`; };
+  const isoHour = (d) => d.toISOString().replace(/:\d{2}\.\d{3}Z$/, ':00Z');
+
+  function startOfDay(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
+  function ceilHour(d) {
+    const x = new Date(d);
+    const exact = x.getMinutes() === 0 && x.getSeconds() === 0 && x.getMilliseconds() === 0;
+    x.setMinutes(0, 0, 0);
+    if (!exact) x.setHours(x.getHours() + 1);
+    return x;
+  }
+
+  function relDay(k) {
+    if (!k) return '—';
+    const diff = Math.round((startOfDay(new Date()) - startOfDay(fromKey(k))) / 86400000);
+    if (diff <= 0) return 'hoje';
+    if (diff === 1) return 'ontem';
+    return `há ${diff} dias`;
+  }
+
+  function deltaInfo(cur, prev) {
+    if (!prev && !cur) return { text: '–', cls: 'delta-flat', value: 0 };
+    if (!prev) return { text: 'novo', cls: 'delta-up', value: Infinity };
+    const v = ((cur - prev) / prev) * 100;
+    const text = `${v > 0 ? '+' : ''}${pctFmt(v, Math.abs(v) < 10 ? 1 : 0)}`;
+    return { text, cls: Math.abs(v) < 0.5 ? 'delta-flat' : v > 0 ? 'delta-up' : 'delta-down', value: v };
+  }
+
+  function niceMax(v) {
+    if (v <= 4) return 4;
+    const p = 10 ** Math.floor(Math.log10(v));
+    const m = v / p;
+    const step = m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10;
+    return step * p;
+  }
+
+  /* ------------------------------------------------------------------------
+     Estado
+     ------------------------------------------------------------------------ */
+  const savedPrefs = readJSON(localStorage, KEY.prefs, {});
+  const state = {
+    mode: 'none', // 'live' | 'demo' | 'snapshot'
+    base: null, // { origin, gc, code }
+    api: null,
+    gen: 0,
+    loading: false,
+    progress: 0,
+    lastUpdated: null,
+    sites: [], // metadados + dados por site
+    childWarning: null,
+    newSites: [],
+    removedSites: [],
+    dismissed: new Set(),
+    errors: [],
+    prefs: {
+      days: savedPrefs.days ?? 30,
+      customStart: savedPrefs.customStart || '',
+      customEnd: savedPrefs.customEnd || '',
+      metric: savedPrefs.metric || 'total',
+      compare: savedPrefs.compare ?? true,
+      auto: savedPrefs.auto ?? 0,
+    },
+    site: 'ALL',
+    pathType: 'all',
+    pathQuery: '',
+    pathLimit: 25,
+    sitesSort: { key: 'total', dir: -1 },
+    pathsSort: { key: 'count', dir: -1 },
+    sitePrefs: readJSON(localStorage, KEY.sitePrefs, {}),
+  };
+
+  function savePrefs() { writeJSON(localStorage, KEY.prefs, state.prefs); }
+
+  /* ------------------------------------------------------------------------
+     Período
+     ------------------------------------------------------------------------ */
+  function computeRange() {
+    const now = new Date();
+    let start;
+    let end;
+    if (state.prefs.days === 'custom' && state.prefs.customStart && state.prefs.customEnd) {
+      start = startOfDay(fromKey(state.prefs.customStart));
+      end = startOfDay(fromKey(state.prefs.customEnd));
+      if (end < start) [start, end] = [end, start];
+      end.setDate(end.getDate() + 1);
+      if (end > now) end = ceilHour(now);
+    } else {
+      const days = Number(state.prefs.days) || 30;
+      start = startOfDay(now);
+      start.setDate(start.getDate() - (days - 1));
+      end = ceilHour(now);
+    }
+    const span = end - start;
+    const prevEnd = new Date(start);
+    const prevStart = new Date(start.getTime() - span);
+    prevStart.setMinutes(0, 0, 0);
+
+    const keys = [];
+    for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) keys.push(dayKey(d));
+    return { start, end, prevStart, prevEnd, keys, hourly: keys.length === 1 };
+  }
+
+  /* ------------------------------------------------------------------------
+     Endereço do site principal e dos sites
+     ------------------------------------------------------------------------ */
+  function parseBase(input) {
+    const s = String(input || '').trim().toLowerCase().replace(/\/+$/, '');
+    if (!s) throw new Error('Informe o site principal da conta.');
+    if (/^https?:\/\//.test(s)) {
+      const u = new URL(s);
+      if (u.protocol !== 'https:') throw new Error('Use um endereço https.');
+      const gc = u.hostname.endsWith('.goatcounter.com');
+      return { origin: u.origin, gc, code: gc ? u.hostname.split('.')[0] : u.hostname, input: s };
+    }
+    if (s.endsWith('.goatcounter.com')) {
+      const code = s.split('.')[0];
+      return { origin: `https://${code}.goatcounter.com`, gc: true, code, input: s };
+    }
+    if (/^[a-z0-9][a-z0-9-]*$/.test(s)) return { origin: `https://${s}.goatcounter.com`, gc: true, code: s, input: s };
+    if (/^[a-z0-9.-]+\.[a-z]{2,}$/.test(s)) return { origin: `https://${s}`, gc: false, code: s, input: s };
+    throw new Error('Endereço inválido. Use o código (ex.: meusite) ou o endereço completo.');
+  }
+
+  function siteOrigin(base, site) {
+    if (base.gc) return `https://${site.code}.goatcounter.com`;
+    if (site.cname) return `https://${site.cname}`;
+    return base.origin;
+  }
+
+  /* ------------------------------------------------------------------------
+     Cliente da API com fila (limite oficial: 4 req/s)
+     ------------------------------------------------------------------------ */
+  class ApiError extends Error {
+    constructor(status, message) { super(message); this.status = status; }
+  }
+
+  class GoatApi {
+    constructor(token) {
+      this.token = token;
+      this.gap = 290; // ~3,4 req/s
+      this.last = 0;
+      this.chain = Promise.resolve();
+    }
+
+    get(url) {
+      const run = async () => {
+        for (let attempt = 0; ; attempt++) {
+          const wait = Math.max(0, this.last + this.gap - Date.now());
+          if (wait) await sleep(wait);
+          this.last = Date.now();
+          let res;
+          try {
+            res = await fetch(url, {
+              headers: { Authorization: `Bearer ${this.token}`, Accept: 'application/json' },
+              credentials: 'omit',
+              cache: 'no-store',
+              referrerPolicy: 'no-referrer',
+            });
+          } catch {
+            throw new ApiError(0, `sem conexão com ${new URL(url).host}`);
+          }
+          if (res.status === 429 && attempt < 3) {
+            const reset = Number(res.headers.get('X-Rate-Limit-Reset')) || 1;
+            await sleep(reset * 1000 + 250);
+            continue;
+          }
+          const type = res.headers.get('content-type') || '';
+          if (!res.ok) {
+            const msg = res.status === 401 ? 'chave da API inválida ou apagada'
+              : res.status === 403 ? 'a chave não tem permissão para esta leitura'
+              : res.status === 404 ? 'site não encontrado'
+              : `HTTP ${res.status}`;
+            throw new ApiError(res.status, msg);
+          }
+          if (!type.includes('json')) throw new ApiError(res.status, 'resposta inesperada (o site existe?)');
+          return res.json();
+        }
+      };
+      const p = this.chain.then(run, run);
+      this.chain = p.catch(() => {});
+      return p;
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     Cache local (dados por site e período)
+     ------------------------------------------------------------------------ */
+  let memCache = readJSON(localStorage, KEY.cache, {});
+  function cacheGet(key) {
+    const e = memCache[key];
+    return e && Date.now() - e.at < CACHE_TTL_MS ? e.data : null;
+  }
+  const persistCache = debounce(() => {
+    const now = Date.now();
+    for (const k of Object.keys(memCache)) if (now - memCache[k].at > CACHE_TTL_MS * 6) delete memCache[k];
+    if (!writeJSON(localStorage, KEY.cache, memCache)) {
+      memCache = {};
+      try { localStorage.removeItem(KEY.cache); } catch { /* ignora */ }
+    }
+  }, 500);
+  function cacheSet(key, data) { memCache[key] = { at: Date.now(), data }; persistCache(); }
+  function cacheClear() { memCache = {}; try { localStorage.removeItem(KEY.cache); } catch { /* ignora */ } }
+
+  /* ------------------------------------------------------------------------
+     Leitura dos dados
+     ------------------------------------------------------------------------ */
+  async function discoverSites(api, base) {
+    const r = await api.get(`${base.origin}/api/v0/sites`);
+    const list = (r.sites || []).filter((s) => s && s.code && s.state !== 'd');
+    const childWarning = list.length === 1 && list[0].parent ? { code: list[0].code, parent: list[0].parent } : null;
+    const sites = list.map((s) => ({
+      id: s.id,
+      code: s.code,
+      cname: s.cname || null,
+      parent: s.parent || null,
+      receivedData: Boolean(s.received_data),
+      linkDomain: s.link_domain || '',
+      createdAt: s.created_at || null,
+      origin: siteOrigin(base, s),
+    }));
+    return { sites, childWarning };
+  }
+
+  async function fetchCore(api, site, range) {
+    const o = site.origin;
+    const q = `start=${encodeURIComponent(isoHour(range.start))}&end=${encodeURIComponent(isoHour(range.end))}`;
+    const qp = `start=${encodeURIComponent(isoHour(range.prevStart))}&end=${encodeURIComponent(isoHour(range.prevEnd))}`;
+
+    const total = await api.get(`${o}/api/v0/stats/total?${q}`);
+    const prev = await api.get(`${o}/api/v0/stats/total?${qp}`);
+
+    const paths = [];
+    const split = {}; // dia → { p, e }
+    const exclude = [];
+    let truncated = false;
+    for (let page = 0; page < MAX_HIT_PAGES; page++) {
+      const ex = exclude.length ? `&exclude_paths=${exclude.join(',')}` : '';
+      const r = await api.get(`${o}/api/v0/stats/hits?${q}&limit=100${ex}`);
+      for (const h of r.hits || []) {
+        exclude.push(h.path_id);
+        const isEvent = Boolean(h.event);
+        paths.push({ id: h.path_id, path: String(h.path ?? ''), title: String(h.title ?? ''), event: isEvent, count: h.count || 0 });
+        for (const st of h.stats || []) {
+          const d = (split[st.day] ||= { p: 0, e: 0 });
+          if (isEvent) d.e += st.daily || 0; else d.p += st.daily || 0;
+        }
+      }
+      if (!r.more) { truncated = false; break; }
+      truncated = true;
+    }
+
+    const days = {};
+    for (const st of total.stats || []) {
+      const s = split[st.day];
+      const t = st.daily || 0;
+      days[st.day] = { t, p: s ? s.p : t, e: s ? s.e : 0, h: (st.hourly || []).slice(0, 24) };
+    }
+    const prevStats = (prev.stats || []).slice().sort((a, b) => a.day.localeCompare(b.day));
+
+    const totalAll = total.total || 0;
+    const events = total.total_events || 0;
+    const prevAll = prev.total || 0;
+    const prevEvents = prev.total_events || 0;
+    return {
+      total: totalAll,
+      events,
+      pages: Math.max(0, totalAll - events),
+      prevTotal: prevAll,
+      prevEvents,
+      prevPages: Math.max(0, prevAll - prevEvents),
+      days,
+      prevSeries: prevStats.map((s) => s.daily || 0),
+      prevHourly: range.hourly && prevStats.length ? (prevStats[prevStats.length - 1].hourly || []).slice(0, 24) : null,
+      paths,
+      truncated,
+    };
+  }
+
+  function bdLabel(kind, s) {
+    if (kind === 'sizes') return SIZE_LABELS[s.id] || s.name || s.id || 'Desconhecido';
+    if (kind === 'toprefs') return s.name ? s.name : 'Direto / sem origem';
+    return s.name || s.id || 'Desconhecido';
+  }
+
+  async function fetchBreakdown(api, site, range) {
+    const q = `start=${encodeURIComponent(isoHour(range.start))}&end=${encodeURIComponent(isoHour(range.end))}`;
+    const out = {};
+    for (const kind of BREAKDOWNS) {
+      try {
+        const r = await api.get(`${site.origin}/api/v0/stats/${kind}?${q}&limit=10`);
+        out[kind] = (r.stats || [])
+          .filter((s) => (s.count || 0) > 0)
+          .map((s) => ({ key: String(s.id ?? s.name ?? ''), name: bdLabel(kind, s), count: s.count || 0 }));
+      } catch (e) {
+        if (e.status === 401) throw e;
+        out[kind] = null; // indisponível
+      }
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------------------
+     Carregamento (com descoberta de sites novos a cada atualização)
+     ------------------------------------------------------------------------ */
+  function knownSites() { return readJSON(localStorage, KEY.known, {}); }
+
+  function trackSiteChanges(baseOrigin, sites) {
+    const all = knownSites();
+    const before = all[baseOrigin];
+    const codes = sites.map((s) => s.code);
+    if (Array.isArray(before)) {
+      const added = codes.filter((c) => !before.includes(c));
+      const removed = before.filter((c) => !codes.includes(c));
+      if (added.length) state.newSites = [...new Set([...state.newSites, ...added])];
+      if (removed.length) state.removedSites = [...new Set([...state.removedSites, ...removed])];
+    }
+    all[baseOrigin] = codes;
+    writeJSON(localStorage, KEY.known, all);
+  }
+
+  function assignColors(sites) {
+    // A cor segue o site (ordem de criação), não a posição no ranking.
+    const byId = sites.slice().sort((a, b) => a.id - b.id);
+    byId.forEach((s, i) => { s.color = i < SERIES_SLOTS ? `var(--s${i + 1})` : 'var(--s-other)'; });
+  }
+
+  async function loadLive(force) {
+    const gen = ++state.gen;
+    const range = computeRange();
+    const api = state.api;
+    state.loading = true;
+    state.errors = [];
+    setProgress(0.03);
+    renderStatus();
+
+    try {
+      // 1. Descobre os sites (sempre na rede; sem rede, usa a última lista).
+      let found;
+      try {
+        found = await discoverSites(api, state.base);
+        writeJSON(localStorage, KEY.sitesCache, { origin: state.base.origin, sites: found.sites, childWarning: found.childWarning });
+        trackSiteChanges(state.base.origin, found.sites);
+      } catch (e) {
+        if (e.status === 401) { tokenRejected(); return; }
+        const cached = readJSON(localStorage, KEY.sitesCache, null);
+        if (!cached || cached.origin !== state.base.origin) throw e;
+        found = cached;
+        state.errors.push(`Lista de sites indisponível (${e.message}); usando a última lista salva.`);
+      }
+      if (gen !== state.gen) return;
+
+      const previous = new Map(state.sites.map((s) => [s.code, s]));
+      state.childWarning = found.childWarning;
+      state.sites = found.sites.map((meta) => {
+        const old = previous.get(meta.code);
+        return { ...meta, data: old && old.rangeKey === rangeKey(range) ? old.data : null, breakdown: old && old.rangeKey === rangeKey(range) ? old.breakdown : null, rangeKey: rangeKey(range), error: null };
+      });
+      assignColors(state.sites);
+      renderAll();
+
+      const visible = state.sites.filter((s) => !isHidden(s.code));
+      const steps = visible.length * 2 || 1;
+      let done = 0;
+      const tick = () => { done++; setProgress(0.05 + (done / steps) * 0.95); };
+
+      // 2. Números principais de cada site.
+      for (const site of visible) {
+        const key = `${site.origin}|${isoHour(range.start)}|${isoHour(range.end)}|core`;
+        try {
+          site.data = (!force && cacheGet(key)) || await fetchCore(api, site, range);
+          cacheSet(key, site.data);
+        } catch (e) {
+          if (e.status === 401) { tokenRejected(); return; }
+          site.error = e.message;
+        }
+        if (gen !== state.gen) return;
+        tick();
+        scheduleRender();
+      }
+
+      // 3. Detalhamentos (dispositivos, sistemas…), em segundo plano.
+      for (const site of visible) {
+        if (site.error) { tick(); continue; }
+        const key = `${site.origin}|${isoHour(range.start)}|${isoHour(range.end)}|bd`;
+        try {
+          site.breakdown = (!force && cacheGet(key)) || await fetchBreakdown(api, site, range);
+          cacheSet(key, site.breakdown);
+        } catch (e) {
+          if (e.status === 401) { tokenRejected(); return; }
+          site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, null]));
+        }
+        if (gen !== state.gen) return;
+        tick();
+        scheduleRender();
+      }
+      state.lastUpdated = new Date();
+    } catch (e) {
+      if (gen === state.gen) state.errors.push(`Não foi possível carregar: ${e.message}.`);
+    } finally {
+      if (gen === state.gen) {
+        state.loading = false;
+        setProgress(1);
+        renderAll();
+      }
+    }
+  }
+
+  const rangeKey = (r) => `${isoHour(r.start)}|${isoHour(r.end)}`;
+
+  function refresh(force = false) {
+    if (state.mode === 'live') return loadLive(force);
+    if (state.mode === 'demo') {
+      state.gen++;
+      state.sites = makeDemo(computeRange());
+      assignColors(state.sites);
+      state.lastUpdated = new Date();
+      renderAll();
+    }
+    return Promise.resolve();
+  }
+
+  /* ------------------------------------------------------------------------
+     Demonstração (dados fictícios, mesmo formato dos dados reais)
+     ------------------------------------------------------------------------ */
+  function seeded(str) {
+    let h = 1779033703 ^ str.length;
+    for (let i = 0; i < str.length; i++) { h = Math.imul(h ^ str.charCodeAt(i), 3432918353); h = (h << 13) | (h >>> 19); }
+    return () => {
+      h = Math.imul(h ^ (h >>> 16), 2246822507);
+      h = Math.imul(h ^ (h >>> 13), 3266489909);
+      return ((h ^= h >>> 16) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeDemo(range) {
+    const defs = [
+      { id: 1, code: 'blog', w: 1.5, ev: 0.25, paths: [['/', 'Início', 0, 0.42], ['/posts/primeiros-passos', 'Primeiros passos', 0, 0.33], ['/sobre', 'Sobre', 0, 0.25], ['newsletter/inscricao', 'Inscrição na newsletter', 1, 0.6], ['post/compartilhar', 'Post compartilhado', 1, 0.4]] },
+      { id: 2, code: 'loja-online', w: 1.25, ev: 0.45, paths: [['/', 'Vitrine', 0, 0.5], ['/produto', 'Página de produto', 0, 0.35], ['/carrinho', 'Carrinho', 0, 0.15], ['carrinho/adicionar', 'Produto no carrinho', 1, 0.55], ['checkout/concluido', 'Compra concluída', 1, 0.2], ['busca/usada', 'Busca usada', 1, 0.25]] },
+      { id: 3, code: 'app-tarefas', w: 1.0, ev: 0.65, paths: [['/', 'Lista de tarefas', 0, 0.7], ['/ajustes', 'Ajustes', 0, 0.3], ['tarefa/criada', 'Tarefa criada', 1, 0.5], ['tarefa/concluida', 'Tarefa concluída', 1, 0.38], ['app/instalado', 'App instalado', 1, 0.12]] },
+      { id: 4, code: 'docs', w: 0.8, ev: 0.1, paths: [['/', 'Documentação', 0, 0.4], ['/guia/instalacao', 'Instalação', 0, 0.35], ['/api', 'Referência da API', 0, 0.25], ['codigo/copiado', 'Código copiado', 1, 1]] },
+      { id: 5, code: 'jogo-palavras', w: 0.7, ev: 0.7, paths: [['/', 'Desafio do dia', 0, 1], ['partida/vitoria', 'Vitória', 1, 0.45], ['partida/derrota', 'Derrota', 1, 0.3], ['resultado/compartilhado', 'Resultado compartilhado', 1, 0.25]] },
+      { id: 6, code: 'portfolio', w: 0.35, ev: 0.15, paths: [['/', 'Início', 0, 0.6], ['/projetos', 'Projetos', 0, 0.4], ['contato/enviado', 'Contato enviado', 1, 1]] },
+      { id: 7, code: 'novo-projeto', w: 0, ev: 0, paths: [] },
+    ];
+    const keys = range.keys;
+    const profile = (h) => (h <= 5 ? 0.1 : h <= 8 ? 0.5 : h <= 11 ? 0.9 : h <= 14 ? 1.1 : h <= 18 ? 0.85 : h <= 22 ? 1.25 : 0.5);
+    const profSum = Array.from({ length: 24 }, (_, h) => profile(h)).reduce((a, b) => a + b, 0);
+
+    return defs.map((def) => {
+      const rnd = seeded(def.code + keys[0] + keys.length);
+      const meta = { id: def.id, code: def.code, cname: null, parent: def.id === 1 ? null : 1, receivedData: def.w > 0, linkDomain: '', origin: '', demo: true };
+      if (!def.w) return { ...meta, data: { total: 0, events: 0, pages: 0, prevTotal: 0, prevEvents: 0, prevPages: 0, days: {}, prevSeries: [], prevHourly: null, paths: [], truncated: false }, breakdown: Object.fromEntries(BREAKDOWNS.map((k) => [k, []])) };
+
+      const days = {};
+      let total = 0;
+      let events = 0;
+      keys.forEach((k, i) => {
+        const dow = fromKey(k).getDay();
+        const weekend = dow === 0 || dow === 6 ? 1.3 : 1;
+        const trend = 1 + (i / Math.max(1, keys.length)) * 0.2;
+        const t = Math.round(60 * def.w * weekend * trend * (0.75 + rnd() * 0.5));
+        const e = Math.round(t * def.ev);
+        const h = Array.from({ length: 24 }, (_, hr) => Math.round((t * profile(hr)) / profSum * (0.7 + rnd() * 0.6)));
+        days[k] = { t, p: t - e, e, h };
+        total += t;
+        events += e;
+      });
+      const prevSeries = keys.map(() => Math.round(60 * def.w * (0.65 + rnd() * 0.45)));
+      const prevTotal = prevSeries.reduce((a, b) => a + b, 0);
+      const pages = total - events;
+      const paths = def.paths.map(([path, title, ev, share], i) => ({
+        id: def.id * 100 + i, path, title, event: Boolean(ev), count: Math.max(1, Math.round((ev ? events : pages) * share)),
+      }));
+      const bd = (pairs) => pairs.map(([key, name, share]) => ({ key, name, count: Math.round(total * share) }));
+      return {
+        ...meta,
+        data: {
+          total, events, pages,
+          prevTotal, prevEvents: Math.round(prevTotal * def.ev), prevPages: prevTotal - Math.round(prevTotal * def.ev),
+          days, prevSeries, prevHourly: range.hourly ? Array.from({ length: 24 }, (_, hr) => Math.round(prevTotal * profile(hr) / profSum)) : null,
+          paths, truncated: false,
+        },
+        breakdown: {
+          sizes: bd([['phone', 'Celular', 0.62], ['desktophd', 'Computador (tela grande)', 0.2], ['desktop', 'Computador', 0.12], ['tablet', 'Tablet', 0.06]]),
+          systems: bd([['Android', 'Android', 0.55], ['iOS', 'iOS', 0.2], ['Windows', 'Windows', 0.17], ['Linux', 'Linux', 0.05], ['macOS', 'macOS', 0.03]]),
+          browsers: bd([['Chrome', 'Chrome', 0.7], ['Safari', 'Safari', 0.17], ['Firefox', 'Firefox', 0.08], ['Edge', 'Edge', 0.05]]),
+          locations: bd([['BR', 'Brazil', 0.86], ['PT', 'Portugal', 0.08], ['US', 'United States', 0.06]]),
+          toprefs: bd([['', 'Direto / sem origem', 0.62], ['google', 'www.google.com', 0.2], ['wa', 'web.whatsapp.com', 0.12], ['gh', 'github.com', 0.06]]),
+          campaigns: def.code === 'loja-online' ? bd([['black-friday', 'black-friday', 0.08]]) : [],
+        },
+      };
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     Preferências por site (nome de exibição, visível/oculto)
+     ------------------------------------------------------------------------ */
+  const isHidden = (code) => Boolean(state.sitePrefs[code]?.hidden);
+  const siteName = (s) => state.sitePrefs[s.code]?.alias || s.code;
+  const visibleSites = () => state.sites.filter((s) => !isHidden(s.code));
+  const scopeSites = () => visibleSites().filter((s) => state.site === 'ALL' || s.code === state.site);
+
+  /* ------------------------------------------------------------------------
+     Renderização
+     ------------------------------------------------------------------------ */
+  let renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; renderAll(); });
+  }
+
+  function renderAll() {
+    renderStatus();
+    renderSiteSelect();
+    renderAlerts();
+    renderKpis();
+    renderTimeline();
+    renderSitesTable();
+    renderPaths();
+    renderHeatmap();
+    renderBreakdowns();
+  }
+
+  function setProgress(p) {
+    state.progress = p;
+    const bar = $('progressBar');
+    bar.style.width = `${Math.round(p * 100)}%`;
+    if (p >= 1) setTimeout(() => { if (!state.loading) bar.style.width = '0'; }, 400);
+    $('refreshIcon').classList.toggle('spin', state.loading);
+  }
+
+  function renderStatus() {
+    const badge = $('modeBadge');
+    const line = $('statusLine');
+    const labels = { live: ['Ao vivo', 'badge badge-live'], demo: ['Demo', 'badge badge-demo'], snapshot: ['Snapshot', 'badge badge-snap'] };
+    const [text, cls] = labels[state.mode] || ['—', 'badge'];
+    badge.textContent = text;
+    badge.className = cls;
+
+    const n = visibleSites().length;
+    const when = state.lastUpdated ? state.lastUpdated.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : null;
+    let msg;
+    if (state.mode === 'live') {
+      msg = state.loading
+        ? `Atualizando ${state.base?.code || ''}… ${Math.round(state.progress * 100)}%`
+        : `${n} site${n === 1 ? '' : 's'} · conta ${state.base?.code || ''}${when ? ` · atualizado às ${when}` : ''}`;
+    } else if (state.mode === 'demo') {
+      msg = 'Dados fictícios para conhecer o painel';
+    } else if (state.mode === 'snapshot') {
+      msg = `Snapshot importado${state.snapshotName ? `: ${state.snapshotName}` : ''}`;
+    } else {
+      msg = '';
+    }
+    line.textContent = msg;
+  }
+
+  function renderSiteSelect() {
+    const sel = $('siteSelect');
+    const sites = visibleSites();
+    if (state.site !== 'ALL' && !sites.some((s) => s.code === state.site)) state.site = 'ALL';
+    sel.innerHTML = `<option value="ALL">Todos os sites (${sites.length})</option>${sites
+      .slice()
+      .sort((a, b) => siteName(a).localeCompare(siteName(b)))
+      .map((s) => `<option value="${esc(s.code)}">${esc(siteName(s))}</option>`)
+      .join('')}`;
+    sel.value = state.site;
+  }
+
+  function renderAlerts() {
+    const items = [];
+    const add = (id, kind, html, action) => { if (!state.dismissed.has(id)) items.push({ id, kind, html, action }); };
+
+    if (state.childWarning) {
+      add('child', 'warn', `Você entrou pelo site <strong>${esc(state.childWarning.code)}</strong>, que é um site filho. Só ele aparece. Para ver todos, entre com o <strong>site principal</strong> da conta.`);
+    }
+    for (const code of state.newSites) add(`new:${code}`, 'info', `<span class="icon">＋</span>Site novo encontrado na conta: <strong>${esc(code)}</strong>. Ele já entrou no painel.`);
+    for (const code of state.removedSites) add(`rm:${code}`, 'warn', `O site <strong>${esc(code)}</strong> não aparece mais na conta.`);
+    for (const e of state.errors) add(`err:${e}`, 'error', esc(e));
+
+    if (state.mode !== 'none' && !state.loading) {
+      // "Sem registros" só faz sentido em períodos de 7 dias ou mais (em "Hoje" é normal).
+      const longRange = computeRange().keys.length >= 7;
+      const zero = [];
+      for (const s of visibleSites()) {
+        if (s.error) {
+          add(`siteerr:${s.code}`, 'error', `Não foi possível ler <strong>${esc(siteName(s))}</strong>: ${esc(s.error)}.`);
+        } else if (!s.receivedData) {
+          add(`nodata:${s.code}`, 'warn', `<strong>${esc(siteName(s))}</strong> nunca recebeu dados. Confira se o app envia para <code>${esc(s.code)}.goatcounter.com/count</code>, com o mesmo nome do site.`);
+        } else if (s.data && s.data.total === 0) {
+          if (longRange) zero.push(s);
+        } else if (s.data && s.data.prevTotal >= 20 && s.data.total < s.data.prevTotal * 0.5) {
+          const d = deltaInfo(s.data.total, s.data.prevTotal);
+          add(`drop:${s.code}`, 'warn', `<strong>${esc(siteName(s))}</strong> caiu ${esc(d.text)} em relação ao período anterior.`);
+        }
+      }
+      if (zero.length) {
+        add(`zero:${zero.map((s) => s.code).join(',')}`, 'warn', `Sem registros neste período: ${zero.map((s) => `<strong>${esc(siteName(s))}</strong>`).join(', ')}.`);
+      }
+    }
+
+    $('alerts').innerHTML = items
+      .map((a) => `<div class="alert alert-${a.kind} alert-row" data-alert="${esc(a.id)}"><span>${a.html}</span><button type="button" class="btn btn-ghost btn-sm" data-dismiss="${esc(a.id)}" aria-label="Dispensar aviso">✕</button></div>`)
+      .join('');
+  }
+
+  function aggregate(sites) {
+    const range = computeRange();
+    const out = { total: 0, pages: 0, events: 0, prevTotal: 0, prevPages: 0, prevEvents: 0, loaded: 0 };
+    const byDay = Object.fromEntries(range.keys.map((k) => [k, { t: 0, p: 0, e: 0 }]));
+    for (const s of sites) {
+      if (!s.data) continue;
+      out.loaded++;
+      out.total += s.data.total;
+      out.pages += s.data.pages;
+      out.events += s.data.events;
+      out.prevTotal += s.data.prevTotal;
+      out.prevPages += s.data.prevPages;
+      out.prevEvents += s.data.prevEvents;
+      for (const [k, v] of Object.entries(s.data.days)) {
+        if (!byDay[k]) continue;
+        byDay[k].t += v.t;
+        byDay[k].p += v.p;
+        byDay[k].e += v.e;
+      }
+    }
+    return { ...out, byDay, range };
+  }
+
+  function setDelta(el, cur, prev) {
+    const d = deltaInfo(cur, prev);
+    el.textContent = d.text;
+    el.className = `delta ${d.cls}`;
+  }
+
+  function renderKpis() {
+    const sites = scopeSites();
+    const a = aggregate(sites);
+    const empty = a.loaded === 0;
+    $('kpiPages').textContent = empty ? '–' : fmt(a.pages);
+    $('kpiEvents').textContent = empty ? '–' : fmt(a.events);
+    setDelta($('kpiPagesDelta'), a.pages, a.prevPages);
+    setDelta($('kpiEventsDelta'), a.events, a.prevEvents);
+
+    const nDays = a.range.keys.length || 1;
+    $('kpiAvg').textContent = empty ? '–' : fmt(a.total / nDays);
+    $('kpiAvgFoot').textContent = `visitas + eventos por dia (${nDays} dia${nDays === 1 ? '' : 's'})`;
+
+    let best = null;
+    for (const [k, v] of Object.entries(a.byDay)) if (!best || v.t > best.v) best = { k, v: v.t };
+    $('kpiBest').textContent = empty || !best || !best.v ? '–' : fmt(best.v);
+    $('kpiBestFoot').textContent = best && best.v ? longDate(best.k) : 'sem registros';
+
+    const vis = visibleSites();
+    const active = vis.filter((s) => s.data && s.data.total > 0).length;
+    $('kpiSites').textContent = vis.length ? `${active}/${vis.length}` : '–';
+    $('kpiSitesFoot').textContent = 'com registros no período';
+  }
+
+  /* ---------- Gráfico de evolução ---------- */
+  function renderTimeline() {
+    const svg = $('timelineSvg');
+    const box = $('timelineBox');
+    const legendEl = $('timelineLegend');
+    const range = computeRange();
+    const metric = range.hourly ? 'total' : state.prefs.metric;
+    const metricLabel = { total: 'Registros', pages: 'Visitas', events: 'Eventos' }[metric];
+    const sites = scopeSites().filter((s) => s.data);
+
+    document.querySelectorAll('#metricSeg button').forEach((b) => {
+      b.disabled = range.hourly && b.dataset.metric !== 'total';
+      b.setAttribute('aria-pressed', String(b.dataset.metric === metric));
+    });
+
+    const xs = range.hourly ? Array.from({ length: 24 }, (_, h) => h) : range.keys;
+    const valueOf = (s, i) => {
+      if (range.hourly) return s.data.days[range.keys[0]]?.h?.[i] || 0;
+      const d = s.data.days[xs[i]];
+      return d ? d[metric === 'total' ? 't' : metric === 'pages' ? 'p' : 'e'] : 0;
+    };
+
+    const series = [];
+    if (state.site === 'ALL' && sites.length > 1) {
+      const totals = xs.map((_, i) => sites.reduce((acc, s) => acc + valueOf(s, i), 0));
+      series.push({ name: 'Todos os sites', color: 'var(--text-secondary)', values: totals, area: true });
+      sites
+        .slice()
+        .sort((a, b) => b.data.total - a.data.total)
+        .slice(0, 4)
+        .forEach((s) => series.push({ name: siteName(s), color: s.color, values: xs.map((_, i) => valueOf(s, i)) }));
+    } else if (sites.length) {
+      const s = sites[0];
+      series.push({ name: siteName(s), color: s.color, values: xs.map((_, i) => valueOf(s, i)), area: true });
+    }
+
+    // Período anterior (só para o total): linha tracejada.
+    if (state.prefs.compare && metric === 'total' && sites.length) {
+      const prevVals = xs.map((_, i) => sites.reduce((acc, s) => {
+        if (range.hourly) return acc + (s.data.prevHourly?.[i] || 0);
+        return acc + (s.data.prevSeries?.[i] || 0);
+      }, 0));
+      if (prevVals.some((v) => v > 0)) series.push({ name: 'Período anterior', color: 'var(--text-muted)', values: prevVals, dashed: true });
+    }
+
+    $('timelineSub').textContent = range.hourly
+      ? 'Registros por hora hoje (visitas + eventos)'
+      : `${metricLabel} por dia${state.site === 'ALL' ? ' — todos os sites e os 4 maiores' : ''}`;
+
+    legendEl.innerHTML = series.length > 1
+      ? series.map((s) => `<span class="legend-item"><span class="legend-swatch${s.dashed ? ' dashed' : ''}" style="background:${s.color}"></span>${esc(s.name)}</span>`).join('')
+      : '';
+
+    const width = Math.max(320, box.clientWidth || 800);
+    const height = 280;
+    const pad = { top: 14, right: 16, bottom: 30, left: 52 };
+    const pw = width - pad.left - pad.right;
+    const ph = height - pad.top - pad.bottom;
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('height', String(height));
+
+    if (!series.length) {
+      svg.innerHTML = `<text x="${width / 2}" y="${height / 2}" text-anchor="middle" style="fill:var(--text-secondary);font-size:13px">${state.loading ? 'Carregando…' : 'Sem dados para mostrar'}</text>`;
+      return;
+    }
+
+    const max = niceMax(Math.max(1, ...series.flatMap((s) => s.values)));
+    const n = xs.length;
+    const x = (i) => pad.left + (n > 1 ? (i / (n - 1)) * pw : pw / 2);
+    const y = (v) => pad.top + ph - (v / max) * ph;
+
+    let out = '';
+    for (let t = 0; t <= 4; t++) {
+      const v = (max / 4) * t;
+      const yy = y(v);
+      out += `<line x1="${pad.left}" x2="${width - pad.right}" y1="${yy}" y2="${yy}" style="stroke:${t === 0 ? 'var(--axis)' : 'var(--grid)'};stroke-width:1" />`;
+      out += `<text x="${pad.left - 8}" y="${yy + 4}" text-anchor="end" class="num" style="fill:var(--text-muted);font-size:10px">${fmt(v)}</text>`;
+    }
+    const every = Math.max(1, Math.ceil(n / 8));
+    xs.forEach((xv, i) => {
+      if (i % every !== 0 && i !== n - 1) return;
+      if (i === n - 1 && i % every !== 0 && (n - 1) % every < every / 2) return; // evita rótulo colado
+      const label = range.hourly ? `${pad2(xv)}h` : shortDate(xv);
+      out += `<text x="${x(i)}" y="${height - 8}" text-anchor="middle" style="fill:var(--text-muted);font-size:10px">${label}</text>`;
+    });
+
+    for (const s of series) {
+      const pts = s.values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`);
+      if (s.area && pts.length > 1) {
+        out += `<path d="M${pts.join('L')}L${x(n - 1).toFixed(1)},${y(0).toFixed(1)}L${x(0).toFixed(1)},${y(0).toFixed(1)}Z" style="fill:${s.color};fill-opacity:0.12;stroke:none" />`;
+      }
+      if (pts.length > 1) {
+        out += `<path d="M${pts.join('L')}" style="fill:none;stroke:${s.color};stroke-width:2;stroke-linejoin:round;stroke-linecap:round${s.dashed ? ';stroke-dasharray:5 4' : ''}" />`;
+      } else {
+        out += `<circle cx="${x(0)}" cy="${y(s.values[0])}" r="4" style="fill:${s.color}" />`;
+      }
+    }
+
+    out += `<line id="tlGuide" x1="0" x2="0" y1="${pad.top}" y2="${pad.top + ph}" style="stroke:var(--text-secondary);stroke-width:1;stroke-dasharray:2 3;opacity:0" />`;
+    out += `<g id="tlDots"></g>`;
+    out += `<rect id="tlHit" x="${pad.left - 6}" y="${pad.top}" width="${pw + 12}" height="${ph}" style="fill:transparent;cursor:crosshair" />`;
+    svg.innerHTML = out;
+
+    const hit = svg.querySelector('#tlHit');
+    const guide = svg.querySelector('#tlGuide');
+    const dots = svg.querySelector('#tlDots');
+    const move = (ev) => {
+      const pt = ev.touches ? ev.touches[0] : ev;
+      const rect = svg.getBoundingClientRect();
+      const sx = ((pt.clientX - rect.left) / rect.width) * width;
+      const i = n > 1 ? Math.max(0, Math.min(n - 1, Math.round(((sx - pad.left) / pw) * (n - 1)))) : 0;
+      guide.setAttribute('x1', x(i));
+      guide.setAttribute('x2', x(i));
+      guide.style.opacity = '0.8';
+      dots.innerHTML = series.map((s) => `<circle cx="${x(i)}" cy="${y(s.values[i])}" r="4" style="fill:${s.color};stroke:var(--bg-surface);stroke-width:2" />`).join('');
+      const title = range.hourly ? `${longDate(range.keys[0])}, ${pad2(xs[i])}h` : longDate(xs[i]);
+      showTooltip(pt, `<div class="tt-title">${esc(title)}</div>${series
+        .map((s) => `<div class="tt-row"><span class="tt-key"><span class="dot" style="background:${s.color}"></span>${esc(s.name)}</span><strong class="num">${fmt(s.values[i])}</strong></div>`)
+        .join('')}`);
+    };
+    const leave = () => { guide.style.opacity = '0'; dots.innerHTML = ''; hideTooltip(); };
+    hit.addEventListener('mousemove', move);
+    hit.addEventListener('touchstart', move, { passive: true });
+    hit.addEventListener('touchmove', move, { passive: true });
+    hit.addEventListener('mouseleave', leave);
+    hit.addEventListener('touchend', leave);
+  }
+
+  /* ---------- Tabela de sites ---------- */
+  function sparkline(site, keys) {
+    if (!site.data || keys.length < 2) return '<span class="muted">—</span>';
+    const vals = keys.map((k) => site.data.days[k]?.t || 0);
+    const max = Math.max(1, ...vals);
+    const w = 96;
+    const h = 24;
+    const pts = vals.map((v, i) => `${((i / (vals.length - 1)) * (w - 2) + 1).toFixed(1)},${(h - 2 - (v / max) * (h - 4)).toFixed(1)}`).join(' ');
+    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polyline points="${pts}" style="fill:none;stroke:${site.color};stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round" /></svg>`;
+  }
+
+  function lastDay(site) {
+    if (!site.data) return null;
+    const keys = Object.keys(site.data.days).filter((k) => site.data.days[k].t > 0).sort();
+    return keys[keys.length - 1] || null;
+  }
+
+  function renderSitesTable() {
+    const body = $('sitesBody');
+    const range = computeRange();
+    const sites = visibleSites();
+    const hiddenCount = state.sites.length - sites.length;
+    $('sitesCount').textContent = `${sites.length} site${sites.length === 1 ? '' : 's'}${hiddenCount ? ` · ${hiddenCount} oculto${hiddenCount === 1 ? '' : 's'}` : ''}`;
+
+    if (!sites.length) {
+      body.innerHTML = `<tr><td colspan="8" class="empty">${state.loading ? 'Procurando os sites da conta…' : 'Nenhum site para mostrar.'}</td></tr>`;
+      return;
+    }
+
+    const grand = sites.reduce((acc, s) => acc + (s.data ? s.data.total : 0), 0);
+    const rows = sites.map((s) => {
+      const d = s.data;
+      const delta = d ? deltaInfo(d.total, d.prevTotal) : null;
+      return { s, d, delta, last: lastDay(s) };
+    });
+    const { key, dir } = state.sitesSort;
+    const val = (r) => {
+      switch (key) {
+        case 'name': return siteName(r.s).toLowerCase();
+        case 'pages': return r.d ? r.d.pages : -1;
+        case 'events': return r.d ? r.d.events : -1;
+        case 'delta': return r.delta ? (Number.isFinite(r.delta.value) ? r.delta.value : 1e9) : -1e9;
+        case 'last': return r.last || '';
+        default: return r.d ? r.d.total : -1;
+      }
+    };
+    rows.sort((a, b) => { const va = val(a); const vb = val(b); return (va > vb ? 1 : va < vb ? -1 : 0) * dir; });
+    document.querySelectorAll('#sitesTable th[data-sort]').forEach((th) => {
+      if (th.dataset.sort === key) th.setAttribute('aria-sort', dir > 0 ? 'ascending' : 'descending');
+      else th.removeAttribute('aria-sort');
+    });
+
+    body.innerHTML = rows.map(({ s, d, delta, last }) => {
+      const alias = state.sitePrefs[s.code]?.alias;
+      const status = s.error ? '<span class="pill pill-bad">erro</span>'
+        : !s.receivedData ? '<span class="pill pill-warn">nunca recebeu dados</span>'
+        : d && d.total === 0 ? '<span class="pill">sem registros</span>' : '';
+      const link = s.origin ? ` <a href="${esc(s.origin)}" target="_blank" rel="noopener noreferrer" title="Abrir no GoatCounter" aria-label="Abrir ${esc(siteName(s))} no GoatCounter">↗</a>` : '';
+      const loading = !d && !s.error ? '<div class="skeleton" style="width:60px;margin-left:auto"></div>' : null;
+      return `<tr class="clickable${state.site === s.code ? ' selected' : ''}" data-code="${esc(s.code)}">
+        <td><div class="site-cell"><span class="dot" style="background:${s.color}"></span>${esc(siteName(s))}${link}</div>
+          ${alias ? `<div class="sub mono">${esc(s.code)}</div>` : ''}${status ? `<div>${status}</div>` : ''}</td>
+        <td>${sparkline(s, range.keys)}</td>
+        <td class="right num">${loading || fmt(d?.pages)}</td>
+        <td class="right num">${loading || fmt(d?.events)}</td>
+        <td class="right num"><strong>${loading || fmt(d?.total)}</strong></td>
+        <td>${d && grand ? `<div class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${Math.max(1.5, (d.total / grand) * 100).toFixed(2)}%;background:${s.color}"></div></div><span class="muted num" style="min-width:3.4em;text-align:right;font-size:0.76rem">${pctFmt((d.total / grand) * 100)}</span></div>` : ''}</td>
+        <td class="right">${delta ? `<span class="delta ${delta.cls}">${esc(delta.text)}</span>` : ''}</td>
+        <td class="muted">${!s.receivedData ? 'nunca' : esc(relDay(last))}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  /* ---------- Páginas e eventos ---------- */
+  function currentPaths() {
+    const q = state.pathQuery.trim().toLowerCase();
+    const list = [];
+    for (const s of scopeSites()) {
+      if (!s.data) continue;
+      for (const p of s.data.paths) {
+        if (state.pathType === 'page' && p.event) continue;
+        if (state.pathType === 'event' && !p.event) continue;
+        if (q && !p.path.toLowerCase().includes(q) && !p.title.toLowerCase().includes(q)) continue;
+        list.push({ ...p, site: s });
+      }
+    }
+    const { key, dir } = state.pathsSort;
+    const val = (r) => (key === 'site' ? siteName(r.site).toLowerCase() : key === 'path' ? r.path.toLowerCase() : r.count);
+    list.sort((a, b) => { const va = val(a); const vb = val(b); return (va > vb ? 1 : va < vb ? -1 : 0) * dir || b.count - a.count; });
+    return list;
+  }
+
+  function renderPaths() {
+    const body = $('pathsBody');
+    const list = currentPaths();
+    const scope = scopeSites().filter((s) => s.data);
+    const scopeTotal = scope.reduce((a, s) => a + s.data.total, 0) || 1;
+    const truncated = scope.filter((s) => s.data.truncated).map((s) => siteName(s));
+    $('pathsSub').textContent = truncated.length
+      ? `Telas e ações registradas. ${truncated.join(', ')}: só as 500 rotas mais usadas foram carregadas.`
+      : 'Telas visitadas e ações registradas pelos apps';
+
+    document.querySelectorAll('#pathsTable th[data-sort]').forEach((th) => {
+      if (th.dataset.sort === state.pathsSort.key) th.setAttribute('aria-sort', state.pathsSort.dir > 0 ? 'ascending' : 'descending');
+      else th.removeAttribute('aria-sort');
+    });
+
+    if (!list.length) {
+      body.innerHTML = `<tr><td colspan="5" class="empty">${state.loading && !scope.length ? 'Carregando…' : 'Nenhuma rota ou evento com esses filtros.'}</td></tr>`;
+      $('pathsMore').classList.add('hidden');
+      return;
+    }
+    const max = Math.max(...list.map((p) => p.count), 1);
+    body.innerHTML = list.slice(0, state.pathLimit).map((p) => {
+      const pct = (p.count / scopeTotal) * 100;
+      return `<tr>
+        <td><span class="site-cell"><span class="dot" style="background:${p.site.color}"></span>${esc(siteName(p.site))}</span></td>
+        <td><div class="path">${esc(p.path || '/')}</div>${p.title && p.title !== p.path ? `<div class="sub">${esc(p.title)}</div>` : ''}</td>
+        <td><span class="pill">${p.event ? 'Evento' : 'Página'}</span></td>
+        <td class="right num"><strong>${fmt(p.count)}</strong></td>
+        <td><div class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, (p.count / max) * 100).toFixed(1)}%;background:${p.site.color}"></div></div><span class="muted num" style="min-width:3.2em;text-align:right;font-size:0.76rem">${pctFmt(pct)}</span></div></td>
+      </tr>`;
+    }).join('');
+    const more = $('pathsMore');
+    more.classList.toggle('hidden', list.length <= state.pathLimit);
+    more.textContent = `Mostrar mais (${fmt(list.length - state.pathLimit)} restantes)`;
+  }
+
+  /* ---------- Mapa de calor ---------- */
+  function renderHeatmap() {
+    const grid = $('heatmap');
+    const range = computeRange();
+    const m = Array.from({ length: 7 }, () => Array(24).fill(0));
+    const daysPerDow = Array(7).fill(0);
+    range.keys.forEach((k) => { daysPerDow[fromKey(k).getDay()]++; });
+    for (const s of scopeSites()) {
+      if (!s.data) continue;
+      for (const [k, v] of Object.entries(s.data.days)) {
+        const dow = fromKey(k).getDay();
+        (v.h || []).forEach((n, h) => { if (h < 24) m[dow][h] += n || 0; });
+      }
+    }
+    const max = Math.max(1, ...m.flat());
+    let html = '<div></div>';
+    for (let h = 0; h < 24; h++) html += `<div class="heat-h">${pad2(h)}</div>`;
+    for (const dow of HEAT_ORDER) {
+      html += `<div class="heat-d">${WEEKDAYS[dow]}</div>`;
+      for (let h = 0; h < 24; h++) {
+        const v = m[dow][h];
+        const level = v === 0 ? 0 : Math.min(5, Math.max(1, Math.ceil((v / max) * 5)));
+        html += `<div class="heat-c" style="background:var(--q${level})" data-dow="${dow}" data-h="${h}" data-v="${v}"></div>`;
+      }
+    }
+    grid.innerHTML = html;
+    grid.onmousemove = (ev) => {
+      const c = ev.target.closest('.heat-c');
+      if (!c) { hideTooltip(); return; }
+      const dow = Number(c.dataset.dow);
+      const v = Number(c.dataset.v);
+      const nd = daysPerDow[dow] || 1;
+      showTooltip(ev, `<div class="tt-title">${WEEKDAYS[dow]}, ${pad2(c.dataset.h)}h às ${pad2(Number(c.dataset.h) + 1)}h</div><div class="tt-row"><span>Total no período</span><strong class="num">${fmt(v)}</strong></div><div class="tt-row"><span>Média por ${WEEKDAYS[dow].toLowerCase()}</span><strong class="num">${(v / nd).toFixed(1).replace('.', ',')}</strong></div>`);
+    };
+    grid.onmouseleave = hideTooltip;
+  }
+
+  /* ---------- Detalhamentos ---------- */
+  function renderBreakdowns() {
+    const sites = scopeSites();
+    for (const kind of BREAKDOWNS) {
+      const el = document.querySelector(`[data-bd="${kind}"]`);
+      const loaded = sites.filter((s) => s.breakdown);
+      const pending = sites.some((s) => !s.breakdown && !s.error && s.receivedData);
+      if (!loaded.length) {
+        el.innerHTML = pending || state.loading
+          ? '<div class="skeleton"></div><div class="skeleton" style="width:70%"></div><div class="skeleton" style="width:45%"></div>'
+          : '<p class="empty">Sem dados.</p>';
+        continue;
+      }
+      const merged = new Map();
+      let unavailable = 0;
+      for (const s of loaded) {
+        const list = s.breakdown[kind];
+        if (list === null) { unavailable++; continue; }
+        for (const it of list) {
+          const k = `${it.key}|${it.name}`;
+          const cur = merged.get(k) || { name: it.name, count: 0 };
+          cur.count += it.count;
+          merged.set(k, cur);
+        }
+      }
+      let items = [...merged.values()].sort((a, b) => b.count - a.count);
+      if (items.length > 6) {
+        const rest = items.slice(5).reduce((a, i) => a + i.count, 0);
+        items = [...items.slice(0, 5), { name: 'Outros', count: rest, other: true }];
+      }
+      const total = items.reduce((a, i) => a + i.count, 0);
+      if (!total) {
+        el.innerHTML = `<p class="empty">${kind === 'campaigns' ? 'Nenhuma campanha no período.' : unavailable ? 'Indisponível para esta chave.' : 'Sem registros no período.'}</p>`;
+        continue;
+      }
+      el.innerHTML = items.map((i) => {
+        const pct = (i.count / total) * 100;
+        return `<div class="bars-item"><div class="bars-top"><span title="${esc(i.name)}">${esc(i.name)}</span><span class="muted num"><strong>${fmt(i.count)}</strong> · ${pctFmt(pct)}</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.max(1.5, pct).toFixed(1)}%;background:${i.other ? 'var(--s-other)' : 'var(--s1)'}"></div></div></div>`;
+      }).join('') + (pending ? '<p class="hint">Carregando os outros sites…</p>' : '');
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     Tooltip e avisos rápidos
+     ------------------------------------------------------------------------ */
+  const tooltip = $('tooltip');
+  function showTooltip(pt, html) {
+    tooltip.innerHTML = html;
+    tooltip.classList.add('visible');
+    const r = tooltip.getBoundingClientRect();
+    const padding = 12;
+    let left = pt.clientX + 14;
+    if (left + r.width > window.innerWidth - padding) left = pt.clientX - r.width - 14;
+    let top = pt.clientY - r.height - 12;
+    if (top < padding) top = pt.clientY + 16;
+    tooltip.style.left = `${Math.max(padding, left)}px`;
+    tooltip.style.top = `${top}px`;
+  }
+  function hideTooltip() { tooltip.classList.remove('visible'); }
+
+  function toast(message, action, ms = 5000) {
+    const el = document.createElement('div');
+    el.className = 'toast';
+    const span = document.createElement('span');
+    span.textContent = message;
+    el.append(span);
+    if (action) {
+      const b = document.createElement('button');
+      b.className = 'btn btn-sm btn-primary';
+      b.textContent = action.label;
+      b.addEventListener('click', () => { el.remove(); action.run(); });
+      el.append(b);
+    }
+    $('toasts').append(el);
+    if (ms) setTimeout(() => el.remove(), ms);
+  }
+
+  /* ------------------------------------------------------------------------
+     Temas
+     ------------------------------------------------------------------------ */
+  function applyTheme(id) {
+    const theme = THEMES.some((t) => t.id === id) ? id : 'meia-noite';
+    document.documentElement.setAttribute('data-theme', theme);
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', THEME_COLOR[theme]);
+    document.querySelectorAll('[data-theme-select]').forEach((s) => { s.value = theme; });
+    try { localStorage.setItem(KEY.theme, theme); } catch { /* ignora */ }
+    if (state.mode !== 'none') renderTimeline();
+  }
+
+  /* ------------------------------------------------------------------------
+     Cofre: a chave da API fica guardada CIFRADA com a senha do usuário.
+     - Senha → chave AES-256 via PBKDF2-SHA-256 (600 mil iterações, salt aleatório de 16 bytes).
+     - Chave da API + site principal → AES-GCM (IV aleatório de 12 bytes; o usuário entra como
+       dado autenticado, então trocar o usuário no storage invalida o cofre).
+     - No localStorage fica só { usuário, salt, iv, texto cifrado }. A senha nunca é salva.
+     - Senha errada = a decifragem falha (o AES-GCM confere a integridade); não existe "hash da senha".
+     - Destravada, a chave da API fica só na memória desta aba. Recarregar ou bloquear pede a senha de novo.
+     ------------------------------------------------------------------------ */
+  const VAULT_KEY = 'gch_vault';
+  const PBKDF2_ITERATIONS = 600000;
+  const AUTO_LOCK_MS = 30 * 60 * 1000;
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const normUser = (u) => String(u || '').trim().toLowerCase();
+
+  function cryptoReady() {
+    return Boolean(window.isSecureContext && window.crypto && crypto.subtle);
+  }
+
+  async function deriveKey(password, salt, iterations) {
+    const material = await crypto.subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
+      material,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+  }
+
+  async function vaultSave(user, password, secret) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(password, salt, PBKDF2_ITERATIONS);
+    const u = normUser(user);
+    const ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: te.encode(`gch-vault-v1|${u}`) },
+      key,
+      te.encode(JSON.stringify(secret)),
+    );
+    const vault = { v: 1, user: u, kdf: 'PBKDF2-SHA256', iter: PBKDF2_ITERATIONS, salt: b64(salt), iv: b64(iv), ct: b64(ct), createdAt: new Date().toISOString() };
+    if (!writeJSON(localStorage, VAULT_KEY, vault)) throw new Error('não foi possível salvar neste navegador');
+  }
+
+  function vaultRead() {
+    const v = readJSON(localStorage, VAULT_KEY, null);
+    return v && v.v === 1 && v.user && v.salt && v.iv && v.ct ? v : null;
+  }
+
+  async function vaultOpen(user, password) {
+    const v = vaultRead();
+    if (!v) throw new Error('nenhuma conta salva');
+    const u = normUser(user);
+    try {
+      const key = await deriveKey(password, unb64(v.salt), v.iter || PBKDF2_ITERATIONS);
+      const pt = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: unb64(v.iv), additionalData: te.encode(`gch-vault-v1|${u}`) },
+        key,
+        unb64(v.ct),
+      );
+      return JSON.parse(td.decode(pt));
+    } catch {
+      throw new Error('Usuário ou senha incorretos.');
+    }
+  }
+
+  function vaultForget() {
+    try { localStorage.removeItem(VAULT_KEY); } catch { /* ignora */ }
+  }
+
+  // Versões anteriores guardavam o token em texto puro: lê uma vez (para o primeiro acesso) e apaga.
+  let legacyToken = '';
+  function takeLegacyToken() {
+    try {
+      legacyToken = sessionStorage.getItem(KEY.token) || localStorage.getItem(KEY.token) || '';
+      localStorage.removeItem(KEY.token);
+      sessionStorage.removeItem(KEY.token);
+    } catch { /* ignora */ }
+  }
+
+  /* ------------------------------------------------------------------------
+     Tela de entrada: primeiro acesso ou senha
+     ------------------------------------------------------------------------ */
+  function loginMessage(kind, text) {
+    const err = $('loginError');
+    const info = $('loginInfo');
+    err.classList.add('hidden');
+    info.classList.add('hidden');
+    if (!text) return;
+    const el = kind === 'error' ? err : info;
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+
+  function showLogin(message, { mode, kind = 'error', prefillUser = '' } = {}) {
+    const vault = vaultRead();
+    const view = mode === 'unlock' && !vault ? 'setup' : mode || (vault ? 'unlock' : 'setup');
+    $('login').classList.remove('hidden');
+    document.body.style.overflow = 'hidden';
+    $('unlockForm').classList.toggle('hidden', view !== 'unlock');
+    $('setupForm').classList.toggle('hidden', view !== 'setup');
+    $('setupBack').classList.toggle('hidden', !(view === 'setup' && vault));
+    $('forgetConfirm').classList.add('hidden');
+    loginMessage(kind, message || (!cryptoReady()
+      ? 'Este navegador não permite cifrar a chave aqui. Abra o painel por https (ou localhost).'
+      : ''));
+
+    if (view === 'unlock') {
+      $('unlockUser').value = vault.user;
+      $('unlockPass').value = '';
+      setTimeout(() => $('unlockPass').focus(), 30);
+    } else {
+      try { $('loginSite').value = $('loginSite').value || localStorage.getItem(KEY.base) || ''; } catch { /* ignora */ }
+      $('setupUser').value = prefillUser || (vault ? vault.user : '') || $('setupUser').value;
+      if (legacyToken && !$('loginToken').value) {
+        $('loginToken').value = legacyToken;
+        loginMessage('info', 'Encontramos uma chave salva sem proteção por uma versão anterior. Crie um usuário e uma senha para guardá-la cifrada.');
+      }
+      setTimeout(() => ($('loginSite').value ? ($('loginToken').value ? $('setupUser') : $('loginToken')) : $('loginSite')).focus(), 30);
+    }
+  }
+
+  function hideLogin() {
+    $('login').classList.add('hidden');
+    document.body.style.overflow = '';
+    ['unlockPass', 'setupPass', 'setupPass2', 'loginToken'].forEach((id) => { $(id).value = ''; });
+  }
+
+  function resetData() {
+    state.gen++;
+    state.sites = [];
+    state.newSites = [];
+    state.removedSites = [];
+    state.errors = [];
+    state.childWarning = null;
+    state.dismissed.clear();
+    state.site = 'ALL';
+    state.loading = false;
+  }
+
+  function startLive(base, token) {
+    resetData();
+    state.mode = 'live';
+    state.base = base;
+    state.api = new GoatApi(token); // a chave decifrada vive só aqui, na memória
+    hideLogin();
+    renderAll();
+    loadLive(false);
+    setupAutoRefresh();
+    armAutoLock();
+  }
+
+  function startDemo() {
+    resetData();
+    state.mode = 'demo';
+    state.api = null;
+    hideLogin();
+    refresh();
+    setupAutoRefresh();
+  }
+
+  /** Tira a chave da memória e volta para a tela de senha. O cofre continua salvo. */
+  function lock(message, opts) {
+    clearTimeout(autoLockTimer);
+    resetData();
+    state.mode = 'none';
+    state.api = null;
+    state.base = null;
+    clearInterval(autoTimer);
+    renderAll();
+    showLogin(message, opts);
+  }
+
+  /** A chave foi recusada pelo GoatCounter: pede uma chave nova (mantendo site e usuário). */
+  function tokenRejected() {
+    const user = vaultRead()?.user || '';
+    lock('A chave da API foi recusada pelo GoatCounter (apagada ou sem permissão). Cole uma chave nova e defina a senha de novo.', { mode: 'setup', prefillUser: user });
+  }
+
+  function forgetAccount() {
+    vaultForget();
+    cacheClear();
+    try { localStorage.removeItem(KEY.sitesCache); } catch { /* ignora */ }
+    lock('Conta removida deste navegador.', { mode: 'setup', kind: 'info' });
+  }
+
+  // Bloqueio automático depois de 30 min sem mexer no painel.
+  let autoLockTimer = null;
+  function armAutoLock() {
+    clearTimeout(autoLockTimer);
+    if (state.mode !== 'live') return;
+    autoLockTimer = setTimeout(() => lock('Painel bloqueado depois de 30 minutos sem uso.', { kind: 'info' }), AUTO_LOCK_MS);
+  }
+  const onActivity = debounce(armAutoLock, 1000);
+
+  // Atraso crescente depois de senhas erradas (atrapalha quem tenta adivinhar pela tela).
+  let failedTries = 0;
+
+  function friendlyApiError(e) {
+    return e.status === 401 ? 'A chave da API foi recusada. Confira se copiou o token inteiro.'
+      : e.status === 403 ? 'A chave não tem permissão de leitura. Crie outra com permissão de ler estatísticas.'
+      : e.status === 0 ? 'Sem conexão com o GoatCounter. Confira a internet e o endereço do site.'
+      : `Não foi possível entrar: ${e.message}. Confira o endereço do site principal.`;
+  }
+
+  async function handleSetup(ev) {
+    ev.preventDefault();
+    const btn = $('loginSubmit');
+    loginMessage();
+    if (!cryptoReady()) { loginMessage('error', 'Este navegador não permite cifrar a chave aqui. Abra o painel por https (ou localhost).'); return; }
+
+    let base;
+    try { base = parseBase($('loginSite').value); } catch (e) { loginMessage('error', e.message); return; }
+    const token = $('loginToken').value.trim();
+    const user = normUser($('setupUser').value);
+    const pass = $('setupPass').value;
+    if (!token) { loginMessage('error', 'Cole a chave da API.'); return; }
+    if (user.length < 3) { loginMessage('error', 'O usuário precisa ter pelo menos 3 caracteres.'); return; }
+    if (pass.length < 8) { loginMessage('error', 'A senha precisa ter pelo menos 8 caracteres.'); return; }
+    if (pass !== $('setupPass2').value) { loginMessage('error', 'As duas senhas não são iguais.'); return; }
+
+    btn.disabled = true;
+    btn.textContent = 'Verificando a chave…';
+    try {
+      await new GoatApi(token).get(`${base.origin}/api/v0/sites`);
+      btn.textContent = 'Cifrando…';
+      await vaultSave(user, pass, { token, base: base.input });
+      try { localStorage.setItem(KEY.base, base.input); } catch { /* ignora */ }
+      legacyToken = '';
+      failedTries = 0;
+      startLive(base, token);
+    } catch (e) {
+      loginMessage('error', e instanceof ApiError ? friendlyApiError(e) : `Não foi possível salvar: ${e.message}.`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Salvar e entrar';
+    }
+  }
+
+  async function handleUnlock(ev) {
+    ev.preventDefault();
+    const btn = $('unlockSubmit');
+    loginMessage();
+    if (!cryptoReady()) { loginMessage('error', 'Este navegador não permite decifrar a chave aqui. Abra o painel por https (ou localhost).'); return; }
+    btn.disabled = true;
+    btn.textContent = 'Destravando…';
+    try {
+      if (failedTries >= 3) await sleep(Math.min(30, 2 ** (failedTries - 2)) * 1000);
+      const secret = await vaultOpen($('unlockUser').value, $('unlockPass').value);
+      failedTries = 0;
+      startLive(parseBase(secret.base), secret.token);
+    } catch (e) {
+      failedTries++;
+      $('unlockPass').value = '';
+      $('unlockPass').focus();
+      loginMessage('error', e.message || 'Usuário ou senha incorretos.');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Entrar';
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     Exportar / importar
+     ------------------------------------------------------------------------ */
+  function download(name, type, content) {
+    const blob = new Blob([content], { type });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  function exportJson() {
+    if (!state.sites.length) { toast('Nada para exportar ainda.'); return; }
+    const range = computeRange();
+    const snapshot = {
+      app: 'goatcounter-hub',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      range: { start: range.start.toISOString(), end: range.end.toISOString(), keys: range.keys },
+      sites: state.sites.map(({ id, code, receivedData, origin, data, breakdown }) => ({ id, code, receivedData, origin, data, breakdown })),
+    };
+    download(`goatcounter-hub-${dayKey(new Date())}.json`, 'application/json', JSON.stringify(snapshot, null, 2));
+  }
+
+  function csvCell(v) {
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; // evita fórmula ao abrir no Excel
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  function exportCsv() {
+    const rows = currentPaths();
+    if (!rows.length) { toast('Nenhuma rota ou evento para exportar.'); return; }
+    const lines = [['site', 'rota', 'titulo', 'tipo', 'registros'].join(';')];
+    for (const r of rows) lines.push([r.site.code, r.path, r.title, r.event ? 'evento' : 'pagina', r.count].map(csvCell).join(';'));
+    download(`goatcounter-rotas-${dayKey(new Date())}.csv`, 'text/csv;charset=utf-8', `﻿${lines.join('\r\n')}`);
+  }
+
+  function sanitizeSnapshot(raw) {
+    if (!raw || raw.app !== 'goatcounter-hub' || !Array.isArray(raw.sites)) throw new Error('arquivo não é um snapshot do GoatCounter Hub');
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const str = (v) => String(v ?? '').slice(0, 500);
+    return raw.sites.slice(0, 200).map((s, i) => {
+      const d = s.data || {};
+      const days = {};
+      for (const [k, v] of Object.entries(d.days || {})) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
+        days[k] = { t: num(v.t), p: num(v.p), e: num(v.e), h: Array.isArray(v.h) ? v.h.slice(0, 24).map(num) : [] };
+      }
+      const bd = {};
+      for (const kind of BREAKDOWNS) {
+        const list = s.breakdown?.[kind];
+        bd[kind] = Array.isArray(list) ? list.slice(0, 50).map((it) => ({ key: str(it.key), name: str(it.name), count: num(it.count) })) : null;
+      }
+      return {
+        id: num(s.id) || i + 1,
+        code: str(s.code).replace(/[^a-z0-9.-]/gi, '-') || `site-${i + 1}`,
+        cname: null,
+        parent: null,
+        receivedData: Boolean(s.receivedData),
+        origin: /^https:\/\/[a-z0-9.-]+$/i.test(s.origin || '') ? s.origin : '',
+        data: {
+          total: num(d.total), events: num(d.events), pages: num(d.pages),
+          prevTotal: num(d.prevTotal), prevEvents: num(d.prevEvents), prevPages: num(d.prevPages),
+          days,
+          prevSeries: Array.isArray(d.prevSeries) ? d.prevSeries.map(num) : [],
+          prevHourly: Array.isArray(d.prevHourly) ? d.prevHourly.slice(0, 24).map(num) : null,
+          paths: Array.isArray(d.paths) ? d.paths.slice(0, 1000).map((p) => ({ id: num(p.id), path: str(p.path), title: str(p.title), event: Boolean(p.event), count: num(p.count) })) : [],
+          truncated: Boolean(d.truncated),
+        },
+        breakdown: bd,
+      };
+    });
+  }
+
+  function importJson(file) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const raw = JSON.parse(String(reader.result));
+        const sites = sanitizeSnapshot(raw);
+        resetData();
+        state.mode = 'snapshot';
+        state.snapshotName = file.name;
+        state.sites = sites;
+        assignColors(state.sites);
+        // O snapshot tem um período fixo: ajusta o filtro para os dias dele.
+        const keys = Array.isArray(raw.range?.keys) ? raw.range.keys.filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)) : [];
+        if (keys.length) {
+          state.prefs.days = 'custom';
+          state.prefs.customStart = keys[0];
+          state.prefs.customEnd = keys[keys.length - 1];
+          syncPeriodUi();
+        }
+        state.lastUpdated = raw.exportedAt ? new Date(raw.exportedAt) : null;
+        hideLogin();
+        renderAll();
+        toast(`Snapshot "${file.name}" carregado.`);
+      } catch (e) {
+        toast(`Falha ao importar: ${e.message}.`);
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  /* ------------------------------------------------------------------------
+     Gerenciar sites
+     ------------------------------------------------------------------------ */
+  function openSitesDialog() {
+    const ed = $('sitesEditor');
+    if (!state.sites.length) { toast('Nenhum site carregado ainda.'); return; }
+    ed.innerHTML = state.sites
+      .slice()
+      .sort((a, b) => a.id - b.id)
+      .map((s) => `<div class="site-edit" data-code="${esc(s.code)}">
+        <input type="checkbox" ${isHidden(s.code) ? '' : 'checked'} aria-label="Mostrar ${esc(s.code)}" />
+        <span class="site-cell"><span class="dot" style="background:${s.color}"></span><span class="mono">${esc(s.code)}</span></span>
+        <input type="text" class="control" maxlength="40" placeholder="Nome de exibição" value="${esc(state.sitePrefs[s.code]?.alias || '')}" aria-label="Nome de exibição de ${esc(s.code)}" />
+        ${s.origin ? `<a href="${esc(s.origin)}" target="_blank" rel="noopener noreferrer">abrir ↗</a>` : '<span></span>'}
+      </div>`)
+      .join('');
+    $('sitesDialog').showModal();
+  }
+
+  function saveSitesDialog() {
+    const prefs = {};
+    let needsLoad = false;
+    document.querySelectorAll('#sitesEditor .site-edit').forEach((row) => {
+      const code = row.dataset.code;
+      const visible = row.querySelector('input[type="checkbox"]').checked;
+      const alias = row.querySelector('input[type="text"]').value.trim().slice(0, 40);
+      if (!visible || alias) prefs[code] = { hidden: !visible, alias };
+      const site = state.sites.find((s) => s.code === code);
+      if (visible && site && !site.data && state.mode === 'live') needsLoad = true;
+    });
+    state.sitePrefs = prefs;
+    writeJSON(localStorage, KEY.sitePrefs, prefs);
+    $('sitesDialog').close();
+    renderAll();
+    if (needsLoad) loadLive(false);
+  }
+
+  /* ------------------------------------------------------------------------
+     Atualização automática
+     ------------------------------------------------------------------------ */
+  let autoTimer = null;
+  function setupAutoRefresh() {
+    clearInterval(autoTimer);
+    const min = Number(state.prefs.auto) || 0;
+    $('autoRefresh').value = String(min);
+    if (!min) return;
+    autoTimer = setInterval(() => {
+      if (!document.hidden && state.mode === 'live' && !state.loading && navigator.onLine) loadLive(true);
+    }, min * 60 * 1000);
+  }
+
+  /* ------------------------------------------------------------------------
+     PWA: service worker com aviso de versão nova, instalação, rede
+     ------------------------------------------------------------------------ */
+  function setupPwa() {
+    const secure = location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname);
+    if ('serviceWorker' in navigator && secure) {
+      let userAskedUpdate = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (userAskedUpdate) location.reload();
+      });
+      navigator.serviceWorker.register('sw.js').then((reg) => {
+        const offer = (worker) => toast('Versão nova do painel disponível.', {
+          label: 'Atualizar agora',
+          run: () => { userAskedUpdate = true; worker.postMessage({ type: 'SKIP_WAITING' }); },
+        }, 0);
+        if (reg.waiting && navigator.serviceWorker.controller) offer(reg.waiting);
+        reg.addEventListener('updatefound', () => {
+          const w = reg.installing;
+          if (!w) return;
+          w.addEventListener('statechange', () => {
+            if (w.state === 'installed' && navigator.serviceWorker.controller) offer(w);
+          });
+        });
+        const check = () => reg.update().catch(() => {});
+        setInterval(check, 60 * 60 * 1000);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+      }).catch(() => { /* sem service worker: o painel funciona igual, só sem modo offline */ });
+    }
+
+    let deferred = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferred = e;
+      $('installBtn').classList.remove('hidden');
+    });
+    $('installBtn').addEventListener('click', async () => {
+      if (!deferred) return;
+      deferred.prompt();
+      await deferred.userChoice.catch(() => {});
+      deferred = null;
+      $('installBtn').classList.add('hidden');
+    });
+    window.addEventListener('appinstalled', () => $('installBtn').classList.add('hidden'));
+
+    const net = () => {
+      $('netDot').classList.toggle('off', !navigator.onLine);
+      $('netText').textContent = navigator.onLine ? 'Online' : 'Offline — mostrando os últimos dados salvos';
+    };
+    window.addEventListener('online', () => { net(); if (state.mode === 'live') loadLive(false); });
+    window.addEventListener('offline', net);
+    net();
+  }
+
+  /* ------------------------------------------------------------------------
+     Interface
+     ------------------------------------------------------------------------ */
+  function syncPeriodUi() {
+    document.querySelectorAll('#periodSeg button').forEach((b) => b.setAttribute('aria-pressed', String(String(state.prefs.days) === b.dataset.days)));
+    $('customRange').classList.toggle('hidden', state.prefs.days !== 'custom');
+    $('customStart').value = state.prefs.customStart || '';
+    $('customEnd').value = state.prefs.customEnd || '';
+    $('compareToggle').checked = Boolean(state.prefs.compare);
+  }
+
+  function periodChanged() {
+    state.pathLimit = 25;
+    savePrefs();
+    syncPeriodUi();
+    if (state.mode === 'snapshot') { renderAll(); return; }
+    refresh(false);
+  }
+
+  function bindUi() {
+    // Temas
+    document.querySelectorAll('[data-theme-select]').forEach((sel) => {
+      sel.innerHTML = THEMES.map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join('');
+      sel.value = document.documentElement.getAttribute('data-theme');
+      sel.addEventListener('change', () => applyTheme(sel.value));
+    });
+
+    // Entrada
+    $('setupForm').addEventListener('submit', handleSetup);
+    $('unlockForm').addEventListener('submit', handleUnlock);
+    $('loginDemo').addEventListener('click', startDemo);
+    document.querySelectorAll('[data-toggle-pass]').forEach((b) => b.addEventListener('click', () => {
+      const i = $(b.dataset.togglePass);
+      i.type = i.type === 'password' ? 'text' : 'password';
+      b.textContent = i.type === 'password' ? 'ver' : 'ocultar';
+    }));
+    $('forgetBtn').addEventListener('click', () => $('forgetConfirm').classList.remove('hidden'));
+    $('forgetNo').addEventListener('click', () => $('forgetConfirm').classList.add('hidden'));
+    $('forgetYes').addEventListener('click', forgetAccount);
+    $('setupBack').addEventListener('click', () => showLogin('', { mode: 'unlock' }));
+    ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach((t) => document.addEventListener(t, onActivity, { passive: true }));
+
+    // Topo
+    $('refreshBtn').addEventListener('click', () => refresh(true));
+    $('autoRefresh').addEventListener('change', (e) => { state.prefs.auto = Number(e.target.value); savePrefs(); setupAutoRefresh(); });
+
+    const menuBtn = $('menuBtn');
+    const menu = $('menuList');
+    const closeMenu = () => { menu.classList.add('hidden'); menuBtn.setAttribute('aria-expanded', 'false'); };
+    menuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = menu.classList.toggle('hidden') === false;
+      menuBtn.setAttribute('aria-expanded', String(open));
+    });
+    document.addEventListener('click', (e) => { if (!menu.contains(e.target)) closeMenu(); });
+    menu.addEventListener('click', (e) => {
+      const action = e.target.closest('[data-action]')?.dataset.action;
+      if (!action) return;
+      closeMenu();
+      if (action === 'sites') openSitesDialog();
+      else if (action === 'export-json') exportJson();
+      else if (action === 'export-csv') exportCsv();
+      else if (action === 'print') window.print();
+      else if (action === 'clear-cache') { cacheClear(); toast('Cache local limpo.'); refresh(true); }
+      else if (action === 'lock') lock('Painel bloqueado.', { kind: 'info' });
+      else if (action === 'forget') {
+        lock('', { mode: 'unlock' });
+        if (vaultRead()) $('forgetConfirm').classList.remove('hidden');
+      }
+    });
+    $('importInput').addEventListener('change', (e) => {
+      const f = e.target.files[0];
+      closeMenu();
+      if (f) importJson(f);
+      e.target.value = '';
+    });
+
+    // Filtros
+    document.querySelectorAll('#periodSeg button').forEach((b) => b.addEventListener('click', () => {
+      if (b.dataset.days === 'custom') {
+        state.prefs.days = 'custom';
+        if (!state.prefs.customStart || !state.prefs.customEnd) {
+          const end = new Date();
+          const start = new Date();
+          start.setDate(end.getDate() - 13);
+          state.prefs.customStart = dayKey(start);
+          state.prefs.customEnd = dayKey(end);
+        }
+        periodChanged();
+        return;
+      }
+      state.prefs.days = Number(b.dataset.days);
+      periodChanged();
+    }));
+    $('customApply').addEventListener('click', () => {
+      const s = $('customStart').value;
+      const e = $('customEnd').value;
+      if (!s || !e) { toast('Escolha as duas datas.'); return; }
+      if (s > dayKey(new Date())) { toast('A data inicial está no futuro.'); return; }
+      state.prefs.customStart = s;
+      state.prefs.customEnd = e;
+      periodChanged();
+    });
+    $('siteSelect').addEventListener('change', (e) => { state.site = e.target.value; state.pathLimit = 25; renderAll(); });
+    $('compareToggle').addEventListener('change', (e) => { state.prefs.compare = e.target.checked; savePrefs(); renderTimeline(); });
+    document.querySelectorAll('#metricSeg button').forEach((b) => b.addEventListener('click', () => {
+      state.prefs.metric = b.dataset.metric;
+      savePrefs();
+      renderTimeline();
+    }));
+
+    // Alertas
+    $('alerts').addEventListener('click', (e) => {
+      const id = e.target.closest('[data-dismiss]')?.dataset.dismiss;
+      if (!id) return;
+      state.dismissed.add(id);
+      if (id.startsWith('new:')) state.newSites = state.newSites.filter((c) => `new:${c}` !== id);
+      if (id.startsWith('rm:')) state.removedSites = state.removedSites.filter((c) => `rm:${c}` !== id);
+      renderAlerts();
+    });
+
+    // Tabela de sites: clique filtra, cabeçalho ordena
+    $('sitesBody').addEventListener('click', (e) => {
+      if (e.target.closest('a')) return;
+      const code = e.target.closest('tr[data-code]')?.dataset.code;
+      if (!code) return;
+      state.site = state.site === code ? 'ALL' : code;
+      state.pathLimit = 25;
+      renderAll();
+    });
+    const sortable = (tableId, sortState, render) => {
+      document.querySelectorAll(`#${tableId} th[data-sort]`).forEach((th) => th.addEventListener('click', () => {
+        const key = th.dataset.sort;
+        if (sortState.key === key) sortState.dir *= -1;
+        else { sortState.key = key; sortState.dir = ['name', 'site', 'path'].includes(key) ? 1 : -1; }
+        render();
+      }));
+    };
+    sortable('sitesTable', state.sitesSort, renderSitesTable);
+    sortable('pathsTable', state.pathsSort, renderPaths);
+
+    // Páginas e eventos
+    document.querySelectorAll('#typeSeg button').forEach((b) => b.addEventListener('click', () => {
+      state.pathType = b.dataset.type;
+      state.pathLimit = 25;
+      document.querySelectorAll('#typeSeg button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+      renderPaths();
+    }));
+    $('pathSearch').addEventListener('input', debounce((e) => { state.pathQuery = e.target.value; state.pathLimit = 25; renderPaths(); }, 150));
+    $('pathsMore').addEventListener('click', () => { state.pathLimit += 25; renderPaths(); });
+
+    // Diálogo de sites
+    $('sitesSave').addEventListener('click', saveSitesDialog);
+    $('sitesCancel').addEventListener('click', () => $('sitesDialog').close());
+    $('sitesReset').addEventListener('click', () => {
+      document.querySelectorAll('#sitesEditor .site-edit').forEach((row) => {
+        row.querySelector('input[type="checkbox"]').checked = true;
+        row.querySelector('input[type="text"]').value = '';
+      });
+    });
+
+    // Teclado: R atualiza, Esc fecha o menu
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeMenu();
+      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+      if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'r' || e.key === 'R') && state.mode !== 'none') {
+        e.preventDefault();
+        refresh(true);
+      }
+    });
+
+    // Volta para a aba: atualiza se os dados estiverem velhos
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || state.mode !== 'live' || state.loading) return;
+      if (!state.lastUpdated || Date.now() - state.lastUpdated.getTime() > CACHE_TTL_MS) loadLive(false);
+    });
+
+    window.addEventListener('resize', debounce(() => { if (state.mode !== 'none') renderTimeline(); }, 150));
+  }
+
+  /* ------------------------------------------------------------------------
+     Início
+     ------------------------------------------------------------------------ */
+  function init() {
+    $('appVersion').textContent = `v${APP_VERSION}`;
+    bindUi();
+    applyTheme(document.documentElement.getAttribute('data-theme'));
+    syncPeriodUi();
+    setupPwa();
+
+    takeLegacyToken();
+    renderAll();
+    showLogin();
+  }
+
+  init();
+})();

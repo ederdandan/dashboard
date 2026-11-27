@@ -1,0 +1,284 @@
+# Histórico da conversa: GoatCounter Hub
+
+Registro da conversa que levou às versões 2.0.0 e 2.1.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
+
+> Nenhuma chave da API foi registrada aqui. Durante os testes, a chave ficou num arquivo local (`C:\Users\ederd\.gc_token`) e nunca apareceu na conversa. Apague esse arquivo quando não precisar mais dele, e apague a chave no GoatCounter se ela foi criada só para os testes.
+
+---
+
+## 1. Análise do `index.html` original
+
+**Pedido:** analisar o arquivo `index.html`.
+
+O arquivo original tinha 2.538 linhas: HTML, CSS e JS num arquivo só, sem dependências. Era um painel com tela de login, modo demonstração com dados simulados, um modo "API real" e uma tentativa de PWA.
+
+### Problemas de segurança encontrados
+1. **XSS armazenado.** `item.path`, `item.title`, `p.name` e os nomes de dispositivos e sistemas vindos da API entravam no `innerHTML` sem escape. Qualquer visitante pode mandar ao GoatCounter um hit com um caminho malicioso, por exemplo `<img src=x onerror=...>`, e esse código rodaria no painel com acesso ao token. Um JSON importado tinha o mesmo risco.
+2. **O token da API ficava em texto puro no `localStorage`.** Somado ao item 1, o token podia ser roubado.
+3. **O login era só decorativo.** Usuário e senha estavam fixos no código e apareciam na tela (`admin` / `Senha1`). Os dados carregavam antes do login, e bastava gravar `{"authenticated":true}` no storage para entrar.
+
+### Bugs encontrados
+4. **Dados de outro período no modo API.** Ao trocar de 30 para 7 dias sem cache válido, o painel não buscava nada novo e continuava mostrando os 30 dias.
+5. **O PWA não funcionava.** O service worker era registrado a partir de uma URL `blob:`, que os navegadores recusam. O erro era engolido. O manifest em `blob:` com `start_url: "."` também era inválido, e mesmo assim o rodapé dizia "offline pronto".
+6. **Números inventados no modo API:**
+   - período anterior = total × 0,9, então a variação era sempre +11,1%;
+   - referrers fixos, sem vir da API;
+   - visitantes únicos = total × 0,42 quando o campo não vinha.
+7. **Paginação ignorada.** A chamada usava `limit=100` e descartava `more`, o que deixava o ranking incompleto.
+8. **A opção "Múltiplos sites" não fazia o que dizia.** Ela nunca chamava `/api/v0/sites`.
+9. **A variação ignorava o filtro de projeto.**
+10. **Problemas menores:**
+    - a busca redesenhava o painel inteiro a cada tecla;
+    - o tema piscava ao carregar;
+    - a legenda do mapa de calor tinha uma cor diferente da usada nas células;
+    - o destaque das células sumia no tema claro.
+
+---
+
+## 2. Como colocar vários apps no painel
+
+**Pedido:** o usuário tem uma conta no GoatCounter com vários sites e quer todos no painel.
+
+Opções levantadas:
+
+| Opção | Como funciona | A favor | Contra |
+|---|---|---|---|
+| **A. Navegador chama a API** | o painel lista os sites e busca os dados de cada um | tempo real, sem infraestrutura | depende de CORS; o token fica no navegador |
+| **B. Snapshot via GitHub Actions** | um cron com o token em `secrets` gera um `data.json` | token protegido, sem CORS, abre na hora | dados atrasados; ficam públicos se o repositório for público |
+| **C. Proxy serverless** (Cloudflare Worker) | o Worker guarda o token e repassa as chamadas | quase tempo real, token protegido | mais uma peça para manter e proteger |
+| **D. Um único site no GoatCounter** | todos os apps contam num site, com prefixo no caminho | uma chamada só | perde o histórico; exige mudar todos os apps |
+
+Na época, a recomendação foi a B, enquanto CORS e o alcance do token não estavam confirmados.
+
+---
+
+## 3. Levantamento dos projetos em `C:\Users\ederd\estudo\IAs\claudeIA`
+
+**Pedido:** ver quais projetos já mandam dados ao GoatCounter e como incluí-los.
+
+Projetos que já tinham GoatCounter nas cópias locais:
+
+| Projeto | Código do site | Como conta |
+|---|---|---|
+| bibliacatolica | `estudo-biblico-catolico` | `count.js`; rotas por hash contadas à mão |
+| conversando-com-catecismo | `catequeseemcancao` | pixel direto; telas e eventos |
+| dicionario-acordes | `dicionario-acordes` | `fetch` direto; fila offline; desligável |
+| tablatura-app | `tablatura-app` | igual ao dicionario-acordes |
+| liturgia-do-dia | `liturgia-do-dia` | `count.js`; separa `/` (navegador) de `/app` (instalado) |
+| pequenos-discipulos | `pequenos-dicipulos` (sic) | `count.js`; telas e eventos |
+| jogos/ludo | `ludo` | `count.js`; eventos `partida/...` |
+
+**Sem GoatCounter nas cópias locais:**
+- os outros 22 jogos de `jogos/`;
+- `diapasao-app`, `duo-learn`, `catechism-cross-reference`, `ludo-toy-box`, `partitura-play`, `mono-split` e as watchfaces.
+
+As cópias locais podem estar desatualizadas em relação ao GitHub.
+
+**Ideia do usuário:** deixar o painel genérico. A pessoa entra com a chave da API e o painel descobre e lê sozinho os sites da conta. Essa foi a direção escolhida.
+
+---
+
+## 4. Uma única chave para todos os sites: testes na API real
+
+**Pergunta:** dá para gerar uma única chave da API que lê todos os sites da conta?
+
+A documentação oficial (`/help/api` e `api.json`) não diz se o token vale para todos os sites nem se a API aceita chamadas do navegador. Por isso, os pontos foram testados com a chave real:
+
+| Teste | Resultado |
+|---|---|
+| `/api/v0/me` | `permissions=127`, `sites=[-1]`: acesso total a todos os sites |
+| `/api/v0/stats/total` em vários subdomínios com a mesma chave | funcionou em todos |
+| `/api/v0/sites` num site **filho** | devolve só o próprio site |
+| `/api/v0/sites` no site **principal** (`catequeseemcancao`, id 133416) | devolve **os 7 sites** |
+| `/api/v0/sites/{id}` num site filho | página de erro em HTML |
+| CORS (preflight e GET) | `Access-Control-Allow-Origin: *`, header `Authorization` permitido |
+| Limite de requisições | `X-Rate-Limit-Limit: 4` por segundo |
+| Paginação de `/stats/hits` | `exclude_paths=<ids separados por vírgula>` enquanto `more=true` |
+| `total` de `/stats/total` | inclui eventos; visitas = `total - total_events` |
+| `/stats/sizes` | `name` vem vazio; o `id` diz o tipo (`phone`, `tablet`, `desktop`, `desktophd`, `unknown`) |
+| `/stats/toprefs` | `name` vazio significa acesso direto |
+
+**Conclusão:** uma chave lê a conta inteira e o navegador pode chamar a API direto, sem proxy e sem GitHub Actions. Para listar todos os sites, o painel precisa do **site principal** da conta.
+
+### Bug encontrado no pequenos-discipulos
+O app envia os dados para `pequenos-dicipulos.goatcounter.com`, sem o "s" (`src/lib/analytics.ts:12`). O site na conta se chama `pequenos-discipulos`, e o GoatCounter mostra `received_data=false`: **o app nunca registrou nenhuma visita**. A correção é trocar o endereço no `analytics.ts`. Ela ainda não foi aplicada, porque fica em outro repositório.
+
+---
+
+## 5. Versão 2.0.0 do painel
+
+**Pedido:**
+- o painel deve achar sozinho os sites novos sempre que o site ou o PWA for atualizado;
+- corrigir os bugs;
+- adicionar melhorias comuns em painéis de acompanhamento;
+- criar 4 temas;
+- documentar a conversa.
+
+### Arquivos
+| Arquivo | Papel |
+|---|---|
+| `index.html` | estrutura da página, com CSP restritiva e sem script inline |
+| `styles.css` | estilos e os 4 temas |
+| `app.js` | toda a lógica: API, descoberta de sites, gráficos, exportação |
+| `theme-init.js` | aplica o tema salvo antes de desenhar a página, sem piscar |
+| `sw.js` | service worker real: offline e aviso de versão nova |
+| `manifest.webmanifest`, `icon.svg` | instalação como app |
+
+O `index.html` antigo, de arquivo único, foi substituído. Ele não estava no git, então não há cópia dele no repositório.
+
+### Como o painel funciona
+1. **Entrada:** só o site principal da conta e a chave da API. Não há mais usuário e senha fixos.
+   - "Lembrar neste dispositivo" desmarcado: a chave fica no `sessionStorage` e some ao fechar o navegador.
+   - Marcado: a chave fica no `localStorage`.
+   - "Sair" apaga a chave e o cache.
+2. **Descoberta dos sites:** toda atualização chama `/api/v0/sites` no site principal. O painel compara com a última lista salva:
+   - site novo: aparece um aviso "Site novo encontrado na conta" e ele já entra no painel;
+   - site removido: aparece um aviso.
+3. **Quando atualiza:**
+   - ao abrir o painel;
+   - no botão "Atualizar" ou na tecla `R`;
+   - na atualização automática (5, 15 ou 30 min);
+   - ao voltar para a aba com dados de mais de 10 min;
+   - quando a internet volta.
+4. **Dados por site:**
+   - `/stats/total` do período e do período anterior, sem números inventados;
+   - `/stats/hits` com paginação até 500 rotas;
+   - depois, em segundo plano, os detalhamentos (telas, sistemas, navegadores, países, origens e campanhas).
+5. **Fila de requisições:** cerca de 3,4 req/s (o limite é 4). Em caso de `429`, o painel espera o tempo do header `X-Rate-Limit-Reset`.
+6. **Cache local:** 10 minutos por site e período. "Atualizar" ignora o cache.
+
+### Bugs corrigidos
+- Todo texto vindo da API ou de JSON importado passa por escape. Uma CSP bloqueia scripts externos e inline. O JSON importado é validado e limpo campo a campo. O CSV exportado neutraliza fórmulas, como `=` no começo de uma célula.
+- O período anterior é real, buscado na API. A variação mostra "novo" quando não havia dados antes.
+- Trocar de período sempre busca os dados certos. Uma carga antiga é descartada se a pessoa mudar o filtro no meio dela.
+- Paginação completa de `/stats/hits`.
+- Service worker e manifest são arquivos reais. Quando há versão nova, o painel avisa com "Atualizar agora", sem recarregar sozinho.
+- O tema é aplicado antes de desenhar a página, então não pisca.
+- A busca tem debounce e redesenha só a tabela.
+
+### Melhorias adicionadas
+- **KPIs:**
+  - visitas e eventos, com variação sobre o período anterior;
+  - média diária;
+  - melhor dia;
+  - sites ativos.
+- **Evolução no período:**
+  - total e os 4 maiores sites, com troca entre Total, Visitas e Eventos;
+  - linha tracejada do período anterior;
+  - linha-guia e tooltip ao passar o mouse;
+  - em "Hoje", gráfico por hora.
+- **Tabela de sites:**
+  - minigráfico de tendência, visitas, eventos, total, fatia do total, variação e último registro;
+  - ordenação pelo título das colunas;
+  - clique filtra o painel inteiro;
+  - link ↗ para o site no GoatCounter.
+- **Avisos automáticos:**
+  - site novo ou removido;
+  - site que nunca recebeu dados (pegou o bug do pequenos-discipulos);
+  - sites sem registros em períodos de 7 dias ou mais;
+  - queda de mais de 50%;
+  - erro de leitura.
+- **Páginas e eventos:**
+  - filtro por tipo e busca;
+  - ordenação e botão "Mostrar mais";
+  - exportação em CSV.
+- **Mapa de calor:**
+  - dia da semana × hora, de segunda a domingo;
+  - tooltip com o total e a média por dia.
+- **Detalhamentos:**
+  - telas, sistemas, navegadores, países, origens e campanhas;
+  - top 5 + "Outros", somando todos os sites do filtro.
+- **Gerenciar sites:**
+  - nome de exibição para cada site;
+  - ocultar sites do painel;
+  - fica salvo neste navegador.
+- **Período personalizado** com data inicial e final.
+- **Exportar e importar snapshot JSON.** A exportação não leva a chave.
+- **Impressão / PDF** com layout próprio.
+- **Modo demonstração** com dados fictícios, para conhecer o painel sem chave.
+- **Acessibilidade:**
+  - foco visível;
+  - `aria-pressed`, `aria-sort` e `aria-live`;
+  - legenda sempre presente com 2 ou mais séries;
+  - a tabela de sites serve como alternativa textual aos gráficos.
+
+### Os 4 temas
+| Tema | Estilo |
+|---|---|
+| **Meia-noite** | escuro azulado (padrão quando o sistema está no modo escuro) |
+| **Grafite** | escuro neutro, destaque verde |
+| **Claro** | claro neutro (padrão quando o sistema está no modo claro) |
+| **Papel** | claro quente, tom sépia, destaque terracota |
+
+As cores dos sites seguem uma paleta categórica de 8 cores, validada para daltonismo nos fundos dos 4 temas. Os temas escuros usam passos próprios, não uma simples inversão. A cor segue o site, pela ordem de criação na conta, e não muda quando a ordenação muda.
+
+### Teste com a conta real
+- Entrada com `catequeseemcancao` + chave: os 7 sites foram descobertos.
+- Nos 30 dias, foram **264 visitas e 687 eventos**.
+- O aviso de "nunca recebeu dados" apareceu para o `pequenos-discipulos`.
+- Para simular um site novo, um site foi removido da lista salva. Ao recarregar, o aviso "Site novo encontrado" apareceu.
+- O gráfico por hora ("Hoje"), os 4 temas, o mapa de calor e os detalhamentos foram conferidos no navegador.
+- O aviso de versão nova do service worker apareceu, e "Atualizar agora" recarregou a página.
+- "Sair" apagou a chave dos dois storages e limpou o cache.
+
+---
+
+## 6. Onde o token fica guardado
+
+**Pergunta:** onde o token fica armazenado e quando é usado?
+
+Na versão 2.0.0, o token ficava no `sessionStorage` por padrão. Com "Lembrar neste dispositivo" marcado, ficava no `localStorage`. Ele só ia no header `Authorization` das chamadas a `*.goatcounter.com`.
+
+**Risco apontado:** todos os apps em `ederdandan.github.io` são a **mesma origem** e compartilham o `localStorage`. Qualquer outro app nesse domínio, ou uma biblioteca de terceiros comprometida, conseguiria ler um token salvo em texto puro.
+
+## 7. Token cifrado com a senha do usuário (v2.1.0)
+
+**Pergunta:** como criptografar a chave da API para deixá-la salva no navegador?
+
+Opções avaliadas:
+
+| Opção | Protege contra outros apps da mesma origem? |
+|---|---|
+| Senha do usuário derivando a chave (PBKDF2 + AES-GCM) | **sim** |
+| Chave não exportável no IndexedDB, sem senha | não: qualquer script da origem pode pedir para decifrar |
+| Windows Hello ou passkey (WebAuthn PRF) | sim, mas o suporte varia e o código é complexo |
+
+**Decisão do usuário:** no primeiro acesso, a pessoa entra com usuário e senha, e essa senha vira a chave da criptografia.
+
+### Como ficou
+- **Primeiro acesso:** site principal, chave da API, usuário e senha (mínimo 8 caracteres, com confirmação).
+  - A chave é validada no GoatCounter.
+  - Depois, `{ token, site }` é cifrado e gravado em `localStorage["gch_vault"]`.
+- **Acessos seguintes:** só usuário e senha. A senha decifra o cofre, e a chave da API passa a viver **só na memória da aba**.
+- **Recarregar a página, "Bloquear" ou 30 minutos sem uso:** a chave sai da memória e o painel pede a senha de novo.
+- **"Esqueci a senha / usar outra conta":** apaga o cofre, depois de confirmar na própria tela. Não há como recuperar a senha.
+- **Chave recusada pelo GoatCounter (401):** o painel volta ao primeiro acesso, com o site e o usuário já preenchidos.
+- **Migração:** um token antigo salvo em texto puro é apagado do storage ao abrir. Ele é usado uma única vez para preencher o primeiro acesso.
+- **Senhas erradas:** depois de 3 tentativas, cada nova tentativa espera um pouco mais.
+
+### Detalhes da criptografia
+- A chave é derivada da senha com PBKDF2-SHA-256 (600.000 iterações, salt aleatório de 16 bytes), gerando uma chave AES-256.
+- A cifra é AES-GCM, com IV aleatório de 12 bytes. O usuário entra como dado autenticado (`gch-vault-v1|<usuário>`).
+- O storage guarda `{ v, user, kdf, iter, salt, iv, ct, createdAt }`. A senha nunca é salva.
+- A senha errada é detectada porque o AES-GCM confere a integridade ao decifrar. Não existe hash da senha guardado.
+- Exige contexto seguro (https ou localhost), porque usa a WebCrypto.
+
+### Limites que continuam
+- Quem copiar o cofre pode tentar adivinhar a senha fora do navegador. Por isso a senha precisa ser longa. A espera entre tentativas na tela não impede esse ataque.
+- Com o painel destravado, um script malicioso rodando **dentro do próprio painel** ainda veria a chave. A CSP e o escape de todo texto reduzem esse risco.
+- A proteção mais forte continua sendo hospedar o painel numa origem só dele.
+
+### Testado no navegador (com a conta real)
+- O primeiro acesso salvou o cofre, e nenhum valor do storage contém a chave em texto puro.
+- Depois de recarregar, a tela pede a senha e o usuário já vem preenchido.
+- Senha errada e usuário errado foram recusados com "Usuário ou senha incorretos.".
+- A senha certa destravou. O usuário é aceito com qualquer combinação de maiúsculas e espaços (`TESTE ` = `teste`).
+- "Bloquear" e "Esqueci a senha" funcionaram, e o cofre foi apagado ao final do teste.
+
+---
+
+## Pendências
+- **Corrigir o pequenos-discipulos:** trocar `pequenos-dicipulos` por `pequenos-discipulos` em `src/lib/analytics.ts:12`.
+- **Os 22 jogos sem métricas:** decidir entre um site por jogo ou um site `jogos` com prefixo no caminho. Nos dois casos, a sugestão é usar como base o `dicionario-acordes/js/analytics.js`, que tem fila offline, respeita `skipgc` e ignora `localhost`.
+- **Origens sempre "Direto":** os apps quase não mandam referrer. Para medir campanhas, use `?utm_campaign=` ou `?ref=` nos links divulgados.
+- **Publicar uma versão nova do painel:** mude `CACHE_VERSION` em `sw.js` para os usuários do PWA receberem o aviso "Versão nova disponível".
