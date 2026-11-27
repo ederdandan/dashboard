@@ -133,16 +133,10 @@
       </div>
 
       <div class="actions">
-        <button id="refreshBtn" class="btn" title="Atualizar dados e procurar sites novos (tecla R)">
+        <button id="refreshBtn" class="btn" title="Buscar dados novos no GoatCounter e guardar (tecla R). Sem clicar, atualiza sozinho uma vez por dia.">
           <svg id="refreshIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
           Atualizar
         </button>
-        <select id="autoRefresh" class="control" aria-label="Atualização automática" title="Atualização automática">
-          <option value="0">Auto: desligado</option>
-          <option value="15">Auto: 15 min</option>
-          <option value="30">Auto: 30 min</option>
-          <option value="60">Auto: 1 hora</option>
-        </select>
         <select id="themeSelect" class="control" aria-label="Tema" data-theme-select></select>
         <button id="installBtn" class="btn btn-primary hidden">Instalar app</button>
         <div class="menu">
@@ -155,7 +149,7 @@
             <label role="menuitem">Importar snapshot (JSON)<input id="importInput" type="file" accept=".json,application/json" hidden /></label>
             <button type="button" role="menuitem" data-action="print">Imprimir / salvar PDF</button>
             <hr />
-            <button type="button" role="menuitem" data-action="clear-cache">Limpar cache local</button>
+            <button type="button" role="menuitem" data-action="clear-cache">Apagar dados guardados e baixar de novo</button>
             <button type="button" role="menuitem" data-action="lock">Bloquear (pede a senha de novo)</button>
             <button type="button" role="menuitem" data-action="forget">Remover conta deste navegador</button>
           </div>

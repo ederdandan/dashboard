@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.1.1';
+  const APP_VERSION = '2.2.0';
   const THEMES = [
     { id: 'meia-noite', label: 'Tema: Meia-noite' },
     { id: 'grafite', label: 'Tema: Grafite' },
@@ -40,10 +40,15 @@
   // A API do GoatCounter tem dois limites: 4 req/s e ~500 chamadas por janela de alguns minutos,
   // contadas POR IP (todos os aparelhos da mesma rede somam). Cada chamada com token também gera
   // uma checagem de CORS (OPTIONS) que conta no limite. Por isso o painel economiza chamadas:
-  const CACHE_TTL_MS = 15 * 60 * 1000; // números principais (total + rotas)
-  const PREV_TTL_MS = 12 * 60 * 60 * 1000; // período anterior (já fechado, quase não muda)
-  const BD_TTL_MS = 60 * 60 * 1000; // detalhamentos (telas, sistemas…)
-  const MIN_FORCE_GAP_MS = 60 * 1000; // "Atualizar" no máximo 1x por minuto
+  //
+  // Modelo "guardar primeiro": os dados baixados ficam guardados no navegador (IndexedDB).
+  // Ao abrir, o painel mostra o que está guardado SEM chamar a API. A API só é chamada quando:
+  //   - a pessoa clica em "Atualizar";
+  //   - os dados guardados têm mais de 1 dia (ou, em "Hoje", são de outro dia);
+  //   - ainda não há dados guardados para o período escolhido.
+  const STALE_MS = 24 * 60 * 60 * 1000;
+  const MIN_FORCE_GAP_MS = 60 * 1000; // "Atualizar" vai à API no máximo 1x por minuto
+  const KEEP_MS = 45 * 24 * 60 * 60 * 1000; // apaga dados guardados há mais de 45 dias
   const RATE_KEY = 'gch_rate_until';
   const MAX_HIT_PAGES = 5; // até 500 rotas/eventos por site
   const SERIES_SLOTS = 8;
@@ -151,7 +156,6 @@
       customEnd: savedPrefs.customEnd || '',
       metric: savedPrefs.metric || 'total',
       compare: savedPrefs.compare ?? true,
-      auto: [0, 15, 30, 60].includes(Number(savedPrefs.auto)) ? Number(savedPrefs.auto) : (savedPrefs.auto ? 15 : 0),
     },
     site: 'ALL',
     pathType: 'all',
@@ -191,6 +195,34 @@
     const keys = [];
     for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) keys.push(dayKey(d));
     return { start, end, prevStart, prevEnd, keys, hourly: keys.length === 1 };
+  }
+
+  /** Identifica o período escolhido (não a hora exata), para guardar um conjunto de dados por período. */
+  function rangeId() {
+    return state.prefs.days === 'custom' ? `c:${state.prefs.customStart}:${state.prefs.customEnd}` : `p:${Number(state.prefs.days) || 30}`;
+  }
+  /** Período dos dados que estão na tela (o dos dados guardados, se for o caso). */
+  function currentRange() { return state.viewRange || computeRange(); }
+  const serializeRange = (r) => ({ start: r.start.toISOString(), end: r.end.toISOString(), prevStart: r.prevStart.toISOString(), prevEnd: r.prevEnd.toISOString(), keys: r.keys, hourly: r.hourly });
+  const reviveRange = (r) => ({ start: new Date(r.start), end: new Date(r.end), prevStart: new Date(r.prevStart), prevEnd: new Date(r.prevEnd), keys: r.keys, hourly: r.hourly });
+
+  /** Dados guardados precisam ser buscados de novo? (mais de 1 dia, ou "Hoje" de outro dia) */
+  function isStale(meta) {
+    if (!meta) return true;
+    if (Date.now() - meta.at > STALE_MS) return true;
+    if (Number(state.prefs.days) === 1 && dayKey(new Date(meta.at)) !== dayKey(new Date())) return true;
+    return false;
+  }
+
+  function whenText(d) {
+    if (!d) return '';
+    const hm = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const k = dayKey(d);
+    const today = dayKey(new Date());
+    const y = new Date(); y.setDate(y.getDate() - 1);
+    if (k === today) return `hoje às ${hm}`;
+    if (k === dayKey(y)) return `ontem às ${hm}`;
+    return `${shortDate(k)} às ${hm}`;
   }
 
   /* ------------------------------------------------------------------------
@@ -314,22 +346,57 @@
   /* ------------------------------------------------------------------------
      Cache local (dados por site e período)
      ------------------------------------------------------------------------ */
-  let memCache = readJSON(localStorage, KEY.cache, {});
-  /** Dado em cache com no máximo `ttl` ms; com ttl = Infinity devolve mesmo vencido. */
-  function cacheGet(key, ttl = CACHE_TTL_MS) {
+  // Guarda no IndexedDB (cabe bem mais que o localStorage, que é dividido com os outros apps do
+  // mesmo domínio). Uma cópia fica em memória para leitura imediata.
+  const idb = (() => {
+    let dbp = null;
+    const open = () => (dbp ||= new Promise((resolve, reject) => {
+      const req = indexedDB.open('gch-hub', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('kv');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    }));
+    const run = (mode, fn) => open().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction('kv', mode);
+      const out = fn(tx.objectStore('kv'));
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    }));
+    return {
+      all: () => run('readonly', (st) => ({ keys: st.getAllKeys(), vals: st.getAll() }))
+        .then(({ keys, vals }) => Object.fromEntries(keys.result.map((k, i) => [k, vals.result[i]]))),
+      put: (k, v) => run('readwrite', (st) => st.put(v, k)),
+      del: (k) => run('readwrite', (st) => st.delete(k)),
+      clear: () => run('readwrite', (st) => st.clear()),
+    };
+  })();
+
+  let memCache = {};
+  const cacheReady = (async () => {
+    try { memCache = (await idb.all()) || {}; } catch { memCache = {}; }
+    try { localStorage.removeItem(KEY.cache); } catch { /* versão antiga guardava aqui */ }
+    const now = Date.now();
+    for (const [k, e] of Object.entries(memCache)) {
+      if (!e || now - e.at > KEEP_MS) { delete memCache[k]; idb.del(k).catch(() => {}); }
+    }
+  })();
+
+  /** Dado guardado com no máximo `ttl` ms de idade; com ttl = Infinity devolve qualquer idade. */
+  function cacheGet(key, ttl = Infinity) {
     const e = memCache[key];
     return e && Date.now() - e.at < ttl ? e.data : null;
   }
-  const persistCache = debounce(() => {
-    const now = Date.now();
-    for (const k of Object.keys(memCache)) if (now - memCache[k].at > 2 * 24 * 60 * 60 * 1000) delete memCache[k];
-    if (!writeJSON(localStorage, KEY.cache, memCache)) {
-      memCache = {};
-      try { localStorage.removeItem(KEY.cache); } catch { /* ignora */ }
-    }
-  }, 500);
-  function cacheSet(key, data) { memCache[key] = { at: Date.now(), data }; persistCache(); }
-  function cacheClear() { memCache = {}; try { localStorage.removeItem(KEY.cache); } catch { /* ignora */ } }
+  const cacheAt = (key) => memCache[key]?.at || 0;
+  function cacheSet(key, data) {
+    const entry = { at: Date.now(), data };
+    memCache[key] = entry;
+    idb.put(key, entry).catch(() => { /* sem IndexedDB: fica só em memória */ });
+  }
+  function cacheClear() {
+    memCache = {};
+    idb.clear().catch(() => {});
+  }
 
   /* ------------------------------------------------------------------------
      Leitura dos dados
@@ -462,78 +529,95 @@
   let rateRetryTimer = null;
 
   async function loadLive(force) {
+    await cacheReady;
+    if (state.mode !== 'live' || !state.base) return;
     const gen = ++state.gen;
-    const range = computeRange();
+    const origin = state.base.origin;
     const api = state.api;
-    const rk = rangeKey(range);
+    const rid = rangeId();
+    const metaKey = `${origin}|${rid}|meta`;
+    const meta = getMeta(origin, rid);
+
     if (force) {
       if (Date.now() - lastForced < MIN_FORCE_GAP_MS) {
         force = false; // evita gastar o limite da API com cliques repetidos
-        toast('Dados atualizados há menos de 1 minuto; usando o que já foi baixado.', null, 3000);
+        toast('Os dados foram atualizados há menos de 1 minuto.', null, 3000);
       } else {
         lastForced = Date.now();
       }
     }
-    state.loading = true;
+    const sitesSaved = readJSON(localStorage, KEY.sitesCache, null);
+    const haveSites = sitesSaved && sitesSaved.origin === origin;
+    // Vai à API só se pediu, se está velho ou se não há nada guardado.
+    const network = force || isStale(meta) || !haveSites;
+    const range = network || !meta ? computeRange() : reviveRange(meta.range);
+    state.viewRange = range;
+
+    const key = (site, kind) => `${site.origin}|${rid}|${kind}`;
+    const combine = (core, prev) => (core ? { ...EMPTY_PREV, ...core, ...(prev || {}) } : null);
+
+    state.loading = network;
     state.errors = [];
     state.rateLimited = 0;
     clearTimeout(rateRetryTimer);
-    setProgress(0.03);
+    if (network) setProgress(0.03);
     renderStatus();
 
-    const keyOf = (site, kind) => `${site.origin}|${rk}|${kind}`;
-    const prevKey = (site) => `${site.origin}|${isoHour(range.prevStart)}|${isoHour(range.prevEnd)}|prev`;
-
     try {
-      // 1. Descobre os sites (sempre na rede; se falhar, usa a última lista salva).
-      let found;
-      try {
-        found = await discoverSites(api, state.base);
-        writeJSON(localStorage, KEY.sitesCache, { origin: state.base.origin, sites: found.sites, childWarning: found.childWarning });
-        trackSiteChanges(state.base.origin, found.sites);
-      } catch (e) {
-        if (e.status === 401) { tokenRejected(); return; }
-        if (e.status === 429) state.rateLimited = e.retryAfter || rateWaitSec();
-        const cached = readJSON(localStorage, KEY.sitesCache, null);
-        if (!cached || cached.origin !== state.base.origin) throw e;
-        found = cached;
-        if (e.status !== 429) state.errors.push(`Lista de sites indisponível (${e.message}); usando a última lista salva.`);
+      // 1. Lista de sites: da API (procura sites novos) ou a guardada.
+      let found = haveSites ? sitesSaved : null;
+      if (network) {
+        try {
+          found = await discoverSites(api, state.base);
+          writeJSON(localStorage, KEY.sitesCache, { origin, sites: found.sites, childWarning: found.childWarning });
+          trackSiteChanges(origin, found.sites);
+        } catch (e) {
+          if (e.status === 401) { tokenRejected(); return; }
+          if (e.status === 429) state.rateLimited = e.retryAfter || rateWaitSec();
+          if (!haveSites) throw e;
+          found = sitesSaved;
+          if (e.status !== 429) state.errors.push(`Lista de sites indisponível (${e.message}); usando a lista guardada.`);
+        }
       }
       if (gen !== state.gen) return;
 
-      // 2. Mostra na hora o que houver em cache (mesmo vencido); depois atualiza pela rede.
+      // 2. Mostra na hora tudo o que está guardado (de qualquer idade).
       state.childWarning = found.childWarning;
-      state.sites = found.sites.map((meta) => {
-        const core = cacheGet(keyOf(meta, 'core'), Infinity);
-        const prev = cacheGet(prevKey(meta), Infinity);
-        return {
-          ...meta,
-          data: core ? { ...EMPTY_PREV, ...core, ...(prev || {}) } : null,
-          breakdown: cacheGet(keyOf(meta, 'bd'), Infinity),
-          rangeKey: rk,
-          error: null,
-        };
-      });
+      state.sites = found.sites.map((m) => ({
+        ...m,
+        data: combine(cacheGet(key(m, 'core')), cacheGet(key(m, 'prev'))),
+        breakdown: cacheGet(key(m, 'bd')),
+        error: null,
+      }));
       assignColors(state.sites);
+      state.lastUpdated = meta ? new Date(meta.at) : null;
       renderAll();
       if (state.rateLimited) throw new ApiError(429, 'limite', state.rateLimited);
 
       const visible = state.sites.filter((s) => !isHidden(s.code));
       // Site que nunca recebeu dados não gasta chamadas: os números são zero.
-      for (const site of visible) if (!site.receivedData) { site.data = { ...EMPTY_CORE, ...EMPTY_PREV }; site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, []])); }
+      for (const site of visible) {
+        if (!site.receivedData) { site.data = { ...EMPTY_CORE, ...EMPTY_PREV }; site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, []])); }
+      }
       const active = visible.filter((s) => s.receivedData);
-      const steps = active.length * 2 || 1;
+      const needCore = active.filter((s) => network || !cacheGet(key(s, 'core')));
+      if (needCore.length) { state.loading = true; setProgress(0.05); renderStatus(); }
       let done = 0;
+      const steps = needCore.length + (state.breakdownsWanted ? active.length : 0) || 1;
       const tick = () => { done++; setProgress(0.05 + (done / steps) * 0.95); };
 
-      // 3. Números principais + período anterior.
-      for (const site of active) {
+      // 3. Números principais + período anterior (o anterior é reaproveitado se for o mesmo período).
+      const psIso = isoHour(range.prevStart);
+      for (const site of needCore) {
         try {
-          let core = !force && cacheGet(keyOf(site, 'core'));
-          if (!core) { core = await fetchCore(api, site, range); cacheSet(keyOf(site, 'core'), core); }
-          let prev = cacheGet(prevKey(site), PREV_TTL_MS);
-          if (!prev) { prev = await fetchPrev(api, site, range); cacheSet(prevKey(site), prev); }
-          site.data = { ...core, ...prev };
+          const core = await fetchCore(api, site, range);
+          cacheSet(key(site, 'core'), core);
+          let prev = cacheGet(key(site, 'prev'));
+          if (!prev || prev.ps !== psIso) {
+            prev = { ...(await fetchPrev(api, site, range)), ps: psIso };
+            cacheSet(key(site, 'prev'), prev);
+          }
+          site.data = combine(core, prev);
           site.error = null;
         } catch (e) {
           if (e.status === 401) { tokenRejected(); return; }
@@ -544,30 +628,33 @@
         tick();
         scheduleRender();
       }
-
-      // 4. Detalhamentos: só quando a seção aparece na tela, com cache de 1 hora.
-      if (!state.breakdownsWanted) {
+      if (network) {
+        cacheSet(metaKey, { range: serializeRange(range) });
         state.lastUpdated = new Date();
-        return;
       }
-      for (const site of active) {
-        if (site.error) { tick(); continue; }
-        if (site.data && site.data.total === 0) { site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, []])); tick(); continue; }
-        const key = keyOf(site, 'bd');
-        try {
-          let bd = cacheGet(key, BD_TTL_MS);
-          if (!bd) { bd = await fetchBreakdown(api, site, range); cacheSet(key, bd); }
-          site.breakdown = bd;
-        } catch (e) {
-          if (e.status === 401) { tokenRejected(); return; }
-          if (e.status === 429) throw e;
-          site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, null]));
+
+      // 4. Detalhamentos: só quando a seção aparece na tela. Valem enquanto forem
+      //    mais novos que os números principais do mesmo site.
+      if (state.breakdownsWanted) {
+        for (const site of active) {
+          const bdKey = key(site, 'bd');
+          const valid = site.breakdown && cacheAt(bdKey) >= cacheAt(key(site, 'core')) - 5 * 60 * 1000;
+          if (site.error || valid) { tick(); continue; }
+          if (site.data && site.data.total === 0) { site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, []])); tick(); continue; }
+          if (!state.loading) { state.loading = true; renderStatus(); }
+          try {
+            site.breakdown = await fetchBreakdown(api, site, range);
+            cacheSet(bdKey, site.breakdown);
+          } catch (e) {
+            if (e.status === 401) { tokenRejected(); return; }
+            if (e.status === 429) throw e;
+            site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, null]));
+          }
+          if (gen !== state.gen) return;
+          tick();
+          scheduleRender();
         }
-        if (gen !== state.gen) return;
-        tick();
-        scheduleRender();
       }
-      state.lastUpdated = new Date();
     } catch (e) {
       if (gen !== state.gen) return;
       if (e.status === 429) {
@@ -584,6 +671,19 @@
         renderAll();
       }
     }
+  }
+
+  /** Registro do último download do período: { at, range } (at = quando foi guardado). */
+  function getMeta(origin, rid) {
+    const k = `${origin}|${rid}|meta`;
+    const d = cacheGet(k);
+    return d && d.range ? { range: d.range, at: cacheAt(k) } : null;
+  }
+
+  /** Atualiza sozinho só quando os dados guardados passaram de 1 dia (sem gastar chamadas à toa). */
+  function maybeAutoRefresh() {
+    if (state.mode !== 'live' || state.loading || !navigator.onLine || document.hidden || !state.base) return;
+    if (isStale(getMeta(state.base.origin, rangeId()))) loadLive(false);
   }
 
   // Detalhamentos só carregam quando a pessoa rola até eles (economiza ~6 chamadas por site).
@@ -606,6 +706,7 @@
     if (state.mode === 'live') return loadLive(force);
     if (state.mode === 'demo') {
       state.gen++;
+      state.viewRange = null;
       state.sites = makeDemo(computeRange());
       assignColors(state.sites);
       state.lastUpdated = new Date();
@@ -740,8 +841,8 @@
       msg = state.loading
         ? `Atualizando ${state.base?.code || ''}… ${Math.round(state.progress * 100)}%`
         : state.rateLimited
-        ? `Aguardando o limite da API · ${n} site${n === 1 ? '' : 's'}${when ? ` · dados de ${when}` : ''}`
-        : `${n} site${n === 1 ? '' : 's'} · conta ${state.base?.code || ''}${when ? ` · atualizado às ${when}` : ''}`;
+        ? `Aguardando o limite da API · ${n} site${n === 1 ? '' : 's'}${state.lastUpdated ? ` · dados de ${whenText(state.lastUpdated)}` : ''}`
+        : `${n} site${n === 1 ? '' : 's'} · conta ${state.base?.code || ''}${state.lastUpdated ? ` · dados de ${whenText(state.lastUpdated)}` : ''}`;
     } else if (state.mode === 'demo') {
       msg = 'Dados fictícios para conhecer o painel';
     } else if (state.mode === 'snapshot') {
@@ -781,7 +882,7 @@
 
     if (state.mode !== 'none' && !state.loading) {
       // "Sem registros" só faz sentido em períodos de 7 dias ou mais (em "Hoje" é normal).
-      const longRange = computeRange().keys.length >= 7;
+      const longRange = currentRange().keys.length >= 7;
       const zero = [];
       for (const s of visibleSites()) {
         if (s.error) {
@@ -806,7 +907,7 @@
   }
 
   function aggregate(sites) {
-    const range = computeRange();
+    const range = currentRange();
     const out = { total: 0, pages: 0, events: 0, prevTotal: 0, prevPages: 0, prevEvents: 0, loaded: 0 };
     const byDay = Object.fromEntries(range.keys.map((k) => [k, { t: 0, p: 0, e: 0 }]));
     for (const s of sites) {
@@ -863,7 +964,7 @@
     const svg = $('timelineSvg');
     const box = $('timelineBox');
     const legendEl = $('timelineLegend');
-    const range = computeRange();
+    const range = currentRange();
     const metric = range.hourly ? 'total' : state.prefs.metric;
     const metricLabel = { total: 'Registros', pages: 'Visitas', events: 'Eventos' }[metric];
     const sites = scopeSites().filter((s) => s.data);
@@ -1005,7 +1106,7 @@
 
   function renderSitesTable() {
     const body = $('sitesBody');
-    const range = computeRange();
+    const range = currentRange();
     const sites = visibleSites();
     const hiddenCount = state.sites.length - sites.length;
     $('sitesCount').textContent = `${sites.length} site${sites.length === 1 ? '' : 's'}${hiddenCount ? ` · ${hiddenCount} oculto${hiddenCount === 1 ? '' : 's'}` : ''}`;
@@ -1117,7 +1218,7 @@
   /* ---------- Mapa de calor ---------- */
   function renderHeatmap() {
     const grid = $('heatmap');
-    const range = computeRange();
+    const range = currentRange();
     const m = Array.from({ length: 7 }, () => Array(24).fill(0));
     const daysPerDow = Array(7).fill(0);
     range.keys.forEach((k) => { daysPerDow[fromKey(k).getDay()]++; });
@@ -1374,6 +1475,7 @@
 
   function resetData() {
     state.gen++;
+    state.viewRange = null;
     state.sites = [];
     state.newSites = [];
     state.removedSites = [];
@@ -1412,7 +1514,7 @@
     state.mode = 'none';
     state.api = null;
     state.base = null;
-    clearInterval(autoTimer);
+    clearInterval(dailyTimer);
     renderAll();
     showLogin(message, opts);
   }
@@ -1532,7 +1634,7 @@
 
   function exportJson() {
     if (!state.sites.length) { toast('Nada para exportar ainda.'); return; }
-    const range = computeRange();
+    const range = currentRange();
     const snapshot = {
       app: 'goatcounter-hub',
       version: 2,
@@ -1661,17 +1763,12 @@
   }
 
   /* ------------------------------------------------------------------------
-     Atualização automática
+     Atualização automática: uma vez por dia (checagem barata a cada 30 min, sem chamar a API)
      ------------------------------------------------------------------------ */
-  let autoTimer = null;
+  let dailyTimer = null;
   function setupAutoRefresh() {
-    clearInterval(autoTimer);
-    const min = Number(state.prefs.auto) || 0;
-    $('autoRefresh').value = String(min);
-    if (!min) return;
-    autoTimer = setInterval(() => {
-      if (!document.hidden && state.mode === 'live' && !state.loading && navigator.onLine) loadLive(false); // usa o cache de 15 min
-    }, min * 60 * 1000);
+    clearInterval(dailyTimer);
+    dailyTimer = setInterval(maybeAutoRefresh, 30 * 60 * 1000);
   }
 
   /* ------------------------------------------------------------------------
@@ -1722,7 +1819,7 @@
       $('netDot').classList.toggle('off', !navigator.onLine);
       $('netText').textContent = navigator.onLine ? 'Online' : 'Offline — mostrando os últimos dados salvos';
     };
-    window.addEventListener('online', () => { net(); if (state.mode === 'live') loadLive(false); });
+    window.addEventListener('online', () => { net(); maybeAutoRefresh(); });
     window.addEventListener('offline', net);
     net();
   }
@@ -1773,7 +1870,6 @@
 
     // Topo
     $('refreshBtn').addEventListener('click', () => refresh(true));
-    $('autoRefresh').addEventListener('change', (e) => { state.prefs.auto = Number(e.target.value); savePrefs(); setupAutoRefresh(); });
 
     const menuBtn = $('menuBtn');
     const menu = $('menuList');
@@ -1792,7 +1888,7 @@
       else if (action === 'export-json') exportJson();
       else if (action === 'export-csv') exportCsv();
       else if (action === 'print') window.print();
-      else if (action === 'clear-cache') { cacheClear(); toast('Cache local limpo.'); refresh(true); }
+      else if (action === 'clear-cache') { cacheClear(); lastForced = 0; toast('Dados guardados apagados; buscando de novo.'); refresh(true); }
       else if (action === 'lock') lock('Painel bloqueado.', { kind: 'info' });
       else if (action === 'forget') {
         lock('', { mode: 'unlock' });
@@ -1900,11 +1996,8 @@
       }
     });
 
-    // Volta para a aba: atualiza se os dados estiverem velhos
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden || state.mode !== 'live' || state.loading) return;
-      if (!state.lastUpdated || Date.now() - state.lastUpdated.getTime() > CACHE_TTL_MS) loadLive(false);
-    });
+    // Volta para a aba/app: atualiza só se os dados guardados passaram de 1 dia.
+    document.addEventListener('visibilitychange', maybeAutoRefresh);
 
     window.addEventListener('resize', debounce(() => { if (state.mode !== 'none') renderTimeline(); }, 150));
   }

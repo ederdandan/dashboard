@@ -1,6 +1,6 @@
 # Histórico da conversa: GoatCounter Hub
 
-Registro da conversa que levou às versões 2.0.0, 2.1.0 e 2.1.1 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
+Registro da conversa que levou às versões 2.0.0 a 2.2.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
 
 > Nenhuma chave da API foi registrada aqui. Durante os testes, a chave ficou num arquivo local (`C:\Users\ederd\.gc_token`) e nunca apareceu na conversa. Apague esse arquivo quando não precisar mais dele, e apague a chave no GoatCounter se ela foi criada só para os testes.
 
@@ -322,6 +322,42 @@ Opções avaliadas:
 1. **Economia de chamadas:** feita na v2.1.1. Resolve o uso normal.
 2. **Snapshot por GitHub Actions:** um robô busca os dados a cada hora e grava um `data.json`. O painel lê esse arquivo, sem chamar a API. O limite deixa de existir para quem olha o painel. Os dados ficam até 1 h atrasados e, num repositório público, ficam públicos.
 3. **Proxy com cache (Cloudflare Worker):** o Worker guarda a chave, chama a API a partir do próprio IP e entrega o mesmo cache para todos os aparelhos. Isso protege o limite da sua internet e os dados continuam privados. É mais uma peça para manter.
+
+---
+
+## 9. Guardar primeiro, atualizar quando precisar (v2.2.0)
+
+**Ideia do usuário:**
+- no primeiro acesso, guardar os dados no navegador;
+- o botão "Atualizar" busca de novo e guarda;
+- se a pessoa ficar um dia sem abrir, atualizar sozinho e guardar.
+
+### Como ficou
+- **Os dados ficam no IndexedDB**, banco `gch-hub`, com uma cópia em memória para abrir na hora. O IndexedDB comporta bem mais que o `localStorage`, que tem uns 5 MB divididos entre todos os apps de `ederdandan.github.io`. Dados guardados há mais de 45 dias são apagados.
+- **Ao abrir o painel**, ele mostra o que está guardado **sem nenhuma chamada à API**. Isso vale até para a lista de sites.
+- **A API só é chamada quando:**
+  - a pessoa clica em **Atualizar** (ou aperta `R`), no máximo 1 vez por minuto;
+  - os dados guardados têm **mais de 1 dia**. Em "Hoje", basta serem de outro dia;
+  - ainda não há dados guardados para o período escolhido (7, 30 ou 90 dias, ou personalizado).
+- **Cada período tem o seu conjunto guardado.** Voltar para um período já baixado não gasta chamadas.
+- **A barra do topo mostra a data dos dados**, por exemplo "dados de hoje às 19:00" ou "dados de ontem às 18:59".
+- **A atualização automática a cada X minutos saiu.** Uma checagem a cada 30 min, ao voltar para a aba e quando a internet volta só confere se os dados passaram de 1 dia. Ela não chama a API à toa.
+- **Os sites novos** são procurados em toda atualização (manual ou diária).
+- **"Apagar dados guardados e baixar de novo"** no menu limpa tudo e baixa outra vez.
+- **"Remover conta deste navegador"** apaga também os dados guardados.
+
+### Teste com a conta real
+| Situação | Chamadas à API |
+|---|---|
+| Primeira entrada (30 dias) | 21 |
+| Reabrir a página e destravar com a senha | **0** |
+| Clicar em Atualizar | 15 (o período anterior é reaproveitado na mesma hora) |
+| Clicar em Atualizar de novo em menos de 1 min | 0 (aviso na tela) |
+| Trocar para 7 dias (ainda sem dados guardados) | 19 |
+| Voltar para 30 dias (já guardado) | **0** |
+| Reabrir com dados de 2 dias atrás | atualizou sozinho e guardou |
+
+> Os dados de estatística guardados não são cifrados, só a chave da API é. Outros apps em `ederdandan.github.io` conseguiriam ler esses números, mas não a chave.
 
 ---
 
