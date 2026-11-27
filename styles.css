@@ -561,3 +561,18 @@ dialog.sheet[open] { display: flex; }
   .set-buttons { grid-template-columns: 1fr; }
   .toast-area { bottom: 0.6rem; }
 }
+
+/* Arrastar para atualizar: o gesto nativo recarregava a página (e pedia a senha de novo).
+   Agora o navegador não recarrega; o painel atualiza só os dados. */
+html, body { overscroll-behavior-y: contain; }
+.pull {
+  position: fixed; top: 0; left: 50%; z-index: 60; pointer-events: none;
+  display: flex; align-items: center; gap: 0.4rem;
+  padding: 0.45rem 0.9rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600;
+  background: var(--bg-surface); color: var(--text-secondary); border: 1px solid var(--border-strong); box-shadow: var(--shadow);
+  transform: translate(-50%, -60px); opacity: 0; transition: opacity 0.15s;
+}
+.pull.show { opacity: 1; }
+.pull.ready { color: var(--accent); border-color: var(--accent); }
+.pull .pull-icon { display: inline-block; transition: transform 0.15s; }
+.pull.ready .pull-icon { transform: rotate(180deg); }

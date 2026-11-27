@@ -1,6 +1,6 @@
 # Histórico da conversa: GoatCounter Hub
 
-Registro da conversa que levou às versões 2.0.0 a 2.4.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
+Registro da conversa que levou às versões 2.0.0 a 2.5.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
 
 > Nenhuma chave da API foi registrada aqui. Durante os testes, a chave ficou num arquivo local (`C:\Users\ederd\.gc_token`) e nunca apareceu na conversa. Apague esse arquivo quando não precisar mais dele, e apague a chave no GoatCounter se ela foi criada só para os testes.
 
@@ -429,6 +429,41 @@ Opções avaliadas:
 - **Gráfico de evolução:** mais baixo no celular (220 px) e com menos rótulos de data.
 
 **Resultado:** a página no celular caiu de **6.059 para 3.971 px** de altura, sem nenhuma rolagem lateral. No computador, o layout continua o mesmo, com o topo mais limpo.
+
+---
+
+## 12. Continuar conectado e arrastar para atualizar (v2.5.0)
+
+**Relato:** no celular, arrastar a tela para baixo para atualizar sempre pedia a senha de novo. O pedido foi uma expiração de 1 dia.
+
+### Causa
+Arrastar para baixo no topo da página é o "puxar para atualizar" do navegador, que **recarrega a página inteira**. A chave da API decifrada existia só na memória da aba, então sumia a cada recarga, e a senha era pedida de novo.
+
+### Correções
+1. **Arrastar para atualizar sem recarregar a página.**
+   - `overscroll-behavior-y: contain` desliga o gesto nativo do navegador.
+   - O painel tem o próprio gesto: uma pílula "Puxe para atualizar" / "Solte para atualizar" aparece no topo, e ao soltar ele atualiza os dados (o mesmo que o botão Atualizar), sem perder a sessão.
+2. **Continuar conectado neste aparelho** (Ajustes → Conta). Opções: não, 1 hora, 8 horas, **1 dia (padrão)** e 7 dias.
+   - Ao entrar com a senha, a chave da API é cifrada de novo com uma **chave AES aleatória e não exportável**. Os bytes dessa chave nunca saem do navegador.
+   - O par fica no IndexedDB `gch-session`, com a data de expiração.
+   - Dentro do prazo, recarregar, arrastar ou reabrir o app entra direto, sem senha e sem chamadas à API.
+   - Os Ajustes mostram até quando o aparelho fica conectado, por exemplo "Conectado até amanhã às 19:20".
+   - **Bloquear**, **Remover conta**, chave recusada pelo GoatCounter ou prazo vencido apagam a sessão e voltam a pedir a senha.
+   - Com o "continuar conectado" ativo, sai o bloqueio por 30 min sem uso, que voltaria a pedir a senha. Com "não", ele continua valendo.
+
+### Troca de segurança
+Durante o prazo, a senha não está protegendo a chave da API neste aparelho. Um script de outro app em `ederdandan.github.io` poderia pedir ao navegador para decifrá-la, mas não conseguiria copiar a chave AES. Por isso:
+- o prazo é limitado;
+- existe a opção "não";
+- a dica nos Ajustes sugere "não" para aparelho compartilhado.
+
+### Teste com a conta real
+| Situação | Resultado |
+|---|---|
+| Entrar, depois recarregar a página | entrou direto, sem senha, com 0 chamadas à API |
+| Gesto de arrastar (eventos de toque) | "Solte para atualizar" e depois atualizou os dados, continuando conectado |
+| Bloquear e recarregar | pediu a senha |
+| Escolher "não" e recarregar | pediu a senha |
 
 ---
 

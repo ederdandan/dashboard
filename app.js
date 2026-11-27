@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.4.0';
+  const APP_VERSION = '2.5.0';
   const THEMES = [
     { id: 'meia-noite', label: 'Tema: Meia-noite', name: 'Meia-noite', desc: 'escuro azulado', sw: ['#0b1120', '#121a2b', '#4da3ff'] },
     { id: 'grafite', label: 'Tema: Grafite', name: 'Grafite', desc: 'escuro neutro', sw: ['#0b0b0b', '#191919', '#2fcf8f'] },
@@ -55,6 +55,12 @@
     { min: 0, label: 'nunca (só manual)' },
   ];
   const DEFAULT_STALE_MIN = 1440;
+  // Quanto tempo o aparelho fica conectado sem pedir a senha (recarregar, arrastar, reabrir o app).
+  const KEEP_OPTIONS = [
+    { min: 0, label: 'não (pedir a senha sempre que abrir)' }, { min: 60, label: '1 hora' },
+    { min: 480, label: '8 horas' }, { min: 1440, label: '1 dia' }, { min: 10080, label: '7 dias' },
+  ];
+  const DEFAULT_KEEP_MIN = 1440;
   const LOW_STALE_MIN = 30; // a partir daqui (para baixo) o painel avisa sobre o limite da API
   const MIN_FORCE_GAP_MS = 60 * 1000; // "Atualizar" vai à API no máximo 1x por minuto
   const KEEP_MS = 45 * 24 * 60 * 60 * 1000; // apaga dados guardados há mais de 45 dias
@@ -169,6 +175,7 @@
       metric: savedPrefs.metric || 'total',
       compare: savedPrefs.compare ?? true,
       staleMin: STALE_OPTIONS.some((o) => o.min === savedPrefs.staleMin) ? savedPrefs.staleMin : DEFAULT_STALE_MIN,
+      keepMin: KEEP_OPTIONS.some((o) => o.min === savedPrefs.keepMin) ? savedPrefs.keepMin : DEFAULT_KEEP_MIN,
     },
     site: 'ALL',
     pathType: 'all',
@@ -238,6 +245,8 @@
     const y = new Date(); y.setDate(y.getDate() - 1);
     if (k === today) return `hoje às ${hm}`;
     if (k === dayKey(y)) return `ontem às ${hm}`;
+    const t = new Date(); t.setDate(t.getDate() + 1);
+    if (k === dayKey(t)) return `amanhã às ${hm}`;
     return `${shortDate(k)} às ${hm}`;
   }
 
@@ -1525,9 +1534,71 @@
     setupAutoRefresh();
   }
 
+  /* ------------------------------------------------------------------------
+     Sessão de "continuar conectado" (padrão: 1 dia)
+     - Ao entrar, a chave da API é cifrada de novo com uma chave AES aleatória e NÃO exportável
+       (os bytes dela nunca saem do navegador), guardada no IndexedDB com a data de expiração.
+     - Recarregar, arrastar para atualizar ou reabrir o app dentro do prazo destrava sem senha.
+     - Bloquear, remover a conta, chave recusada ou prazo vencido apagam a sessão.
+     - Troca: durante o prazo, a senha não protege a chave neste aparelho. Quem quiser a proteção
+       máxima escolhe "não" em Ajustes → Conta.
+     ------------------------------------------------------------------------ */
+  const sessDb = () => new Promise((resolve, reject) => {
+    const req = indexedDB.open('gch-session', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('kv');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  async function sessOp(mode, fn) {
+    const db = await sessDb();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('kv', mode);
+        const r = fn(tx.objectStore('kv'));
+        tx.oncomplete = () => resolve(r && r.result);
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally { db.close(); }
+  }
+
+  async function sessionSave(token, baseInput) {
+    const min = state.prefs.keepMin;
+    if (!min || !cryptoReady()) { await sessionClear(); return; }
+    try {
+      const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, te.encode(JSON.stringify({ token, base: baseInput })));
+      const user = vaultRead()?.user || '';
+      await sessOp('readwrite', (st) => st.put({ key, iv, ct, user, exp: Date.now() + min * 60 * 1000 }, 'session'));
+    } catch { /* sem IndexedDB/WebCrypto: só não lembra a sessão */ }
+  }
+
+  async function sessionRestore() {
+    try {
+      const sess = await sessOp('readonly', (st) => st.get('session'));
+      if (!sess) return null;
+      const vault = vaultRead();
+      if (!vault || sess.user !== vault.user || Date.now() > sess.exp) { await sessionClear(); return null; }
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sess.iv }, sess.key, sess.ct);
+      return { ...JSON.parse(td.decode(pt)), exp: sess.exp };
+    } catch {
+      await sessionClear();
+      return null;
+    }
+  }
+
+  async function sessionClear() {
+    try { await sessOp('readwrite', (st) => st.delete('session')); } catch { /* ignora */ }
+  }
+
+  async function sessionExpiry() {
+    try { return (await sessOp('readonly', (st) => st.get('session')))?.exp || 0; } catch { return 0; }
+  }
+
   /** Tira a chave da memória e volta para a tela de senha. O cofre continua salvo. */
   function lock(message, opts) {
     clearTimeout(autoLockTimer);
+    sessionClear();
     resetData();
     state.mode = 'none';
     state.api = null;
@@ -1554,7 +1625,7 @@
   let autoLockTimer = null;
   function armAutoLock() {
     clearTimeout(autoLockTimer);
-    if (state.mode !== 'live') return;
+    if (state.mode !== 'live' || state.prefs.keepMin) return; // com "continuar conectado", não bloqueia por inatividade
     autoLockTimer = setTimeout(() => lock('Painel bloqueado depois de 30 minutos sem uso.', { kind: 'info' }), AUTO_LOCK_MS);
   }
   const onActivity = debounce(armAutoLock, 1000);
@@ -1604,6 +1675,7 @@
       legacyToken = '';
       failedTries = 0;
       startLive(base, token);
+      sessionSave(token, base.input);
       if (!validated) toast(`Chave salva sem conferir: a API do GoatCounter está no limite de uso. O painel carrega sozinho em ${waitText(rateWaitSec())}.`, null, 9000);
     } catch (e) {
       loginMessage('error', e instanceof ApiError ? friendlyApiError(e) : `Não foi possível salvar: ${e.message}.`);
@@ -1625,6 +1697,7 @@
       const secret = await vaultOpen($('unlockUser').value, $('unlockPass').value);
       failedTries = 0;
       startLive(parseBase(secret.base), secret.token);
+      sessionSave(secret.token, secret.base);
     } catch (e) {
       failedTries++;
       $('unlockPass').value = '';
@@ -1795,6 +1868,15 @@
     dailyTimer = setInterval(maybeAutoRefresh, every * 60 * 1000);
   }
 
+  async function updateKeepInfo() {
+    const el = $('keepInfo');
+    if (state.mode !== 'live') { el.textContent = ''; return; }
+    const exp = state.prefs.keepMin ? await sessionExpiry() : 0;
+    el.textContent = exp
+      ? `Conectado até ${whenText(new Date(exp))}. Depois disso, ou ao tocar em Bloquear, o painel pede a senha.`
+      : 'A senha é pedida sempre que o painel é aberto ou recarregado.';
+  }
+
   function openSettings() {
     const live = state.mode === 'live';
     const days = state.prefs.days === 'custom' ? 'período personalizado' : Number(state.prefs.days) === 1 ? 'hoje' : `${state.prefs.days} dias`;
@@ -1809,6 +1891,9 @@
     $('forgetMenuBtn').classList.toggle('hidden', !v);
     $('staleSelect').value = String(state.prefs.staleMin);
     $('staleWarn').classList.toggle('hidden', !(state.prefs.staleMin && state.prefs.staleMin <= LOW_STALE_MIN));
+    $('keepSelect').value = String(state.prefs.keepMin);
+    $('keepField').classList.toggle('hidden', state.mode !== 'live');
+    updateKeepInfo();
     $('appVersion2').textContent = `v${APP_VERSION}`;
     applyTheme(document.documentElement.getAttribute('data-theme'));
     $('settingsDialog').showModal();
@@ -1910,6 +1995,24 @@
     stale.value = String(state.prefs.staleMin);
     stale.addEventListener('change', () => onStaleChange(Number(stale.value)));
 
+    const keep = $('keepSelect');
+    keep.innerHTML = KEEP_OPTIONS.map((o) => `<option value="${o.min}">${esc(o.label)}${o.min === DEFAULT_KEEP_MIN ? ' (padrão)' : ''}</option>`).join('');
+    keep.value = String(state.prefs.keepMin);
+    keep.addEventListener('change', async () => {
+      state.prefs.keepMin = Number(keep.value);
+      savePrefs();
+      if (!state.prefs.keepMin) {
+        await sessionClear();
+        armAutoLock();
+        toast('Este aparelho vai pedir a senha sempre que o painel for aberto.', null, 4000);
+      } else if (state.mode === 'live' && state.api) {
+        clearTimeout(autoLockTimer);
+        await sessionSave(state.api.token, state.base.input); // novo prazo vale a partir de agora
+        toast(`Conectado neste aparelho por ${KEEP_OPTIONS.find((o) => o.min === state.prefs.keepMin).label}.`, null, 4000);
+      }
+      updateKeepInfo();
+    });
+
     // Entrada
     $('setupForm').addEventListener('submit', handleSetup);
     $('unlockForm').addEventListener('submit', handleUnlock);
@@ -1929,6 +2032,36 @@
 
     // Topo
     $('refreshBtn').addEventListener('click', () => refresh(true));
+
+    // Arrastar para atualizar (celular): atualiza os dados sem recarregar a página.
+    const pull = $('pullIndicator');
+    let pullStart = null;
+    let pullReady = false;
+    document.addEventListener('touchstart', (e) => {
+      const blocked = state.mode === 'none' || document.querySelector('dialog[open]') || window.scrollY > 0;
+      pullStart = blocked ? null : e.touches[0].clientY;
+      pullReady = false;
+    }, { passive: true });
+    document.addEventListener('touchmove', (e) => {
+      if (pullStart === null) return;
+      const dy = e.touches[0].clientY - pullStart;
+      if (dy <= 10 || window.scrollY > 0) { pull.classList.remove('show', 'ready'); pullReady = false; return; }
+      const y = Math.min(dy, 120) * 0.6 - 50;
+      pull.style.transform = `translate(-50%, ${y}px)`;
+      pullReady = dy > 90;
+      pull.classList.add('show');
+      pull.classList.toggle('ready', pullReady);
+      pull.querySelector('.pull-text').textContent = pullReady ? 'Solte para atualizar' : 'Puxe para atualizar';
+    }, { passive: true });
+    const endPull = () => {
+      if (pullStart === null) return;
+      pullStart = null;
+      pull.classList.remove('show', 'ready');
+      pull.style.transform = '';
+      if (pullReady) { pullReady = false; refresh(true); }
+    };
+    document.addEventListener('touchend', endPull, { passive: true });
+    document.addEventListener('touchcancel', () => { pullReady = false; endPull(); }, { passive: true });
 
     // Detalhamentos em abas no celular (um cartão por vez)
     $('bdTabs').addEventListener('click', (e) => {
@@ -2085,6 +2218,18 @@
 
     takeLegacyToken();
     renderAll();
+    restoreOrLogin();
+  }
+
+  // Dentro do prazo de "continuar conectado", entra direto, sem pedir a senha.
+  async function restoreOrLogin() {
+    const login = $('login');
+    login.style.visibility = 'hidden'; // evita piscar a tela de senha enquanto confere a sessão
+    const sess = await sessionRestore();
+    login.style.visibility = '';
+    if (sess) {
+      try { startLive(parseBase(sess.base), sess.token); return; } catch { /* sessão inválida */ }
+    }
     showLogin();
   }
 

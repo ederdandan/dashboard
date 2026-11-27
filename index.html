@@ -387,6 +387,12 @@
       <section class="set-group">
         <h3>Conta</h3>
         <p class="hint" id="accountInfo"></p>
+        <div class="field" id="keepField">
+          <label for="keepSelect">Continuar conectado neste aparelho</label>
+          <select id="keepSelect" class="control"></select>
+          <span class="hint" id="keepInfo"></span>
+          <span class="hint">Enquanto estiver conectado, recarregar ou reabrir o app não pede a senha. Em aparelho compartilhado, escolha "não".</span>
+        </div>
         <div class="set-buttons">
           <button type="button" class="btn" data-action="lock" id="lockBtn">Bloquear (pede a senha de novo)</button>
           <button type="button" class="btn btn-danger" data-action="forget" id="forgetMenuBtn">Remover conta deste aparelho</button>
@@ -412,6 +418,9 @@
       </div>
     </form>
   </dialog>
+
+  <!-- Arrastar para baixo no topo da página: atualiza os dados (sem recarregar a página) -->
+  <div id="pullIndicator" class="pull" aria-hidden="true"><span class="pull-icon">↓</span><span class="pull-text">Puxe para atualizar</span></div>
 
   <div id="tooltip" class="tooltip" role="tooltip"></div>
   <div id="toasts" class="toast-area" aria-live="polite"></div>
