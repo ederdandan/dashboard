@@ -412,3 +412,152 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
   .topbar, .filters .card-tools, .footer, .toast-area, .actions { display: none !important; }
   .card, .kpi { box-shadow: none; break-inside: avoid; }
 }
+
+/* ==========================================================================
+   v2.4 — Ajustes em folha + layout pensado para celular
+   ========================================================================== */
+.btn-danger { color: var(--bad); border-color: var(--bad); background: var(--bad-bg); }
+.btn-danger:hover { border-color: var(--bad); background: var(--bad-bg); filter: brightness(1.1); }
+
+/* Folha de Ajustes: janela no computador, folha que sobe de baixo no celular */
+dialog.sheet { width: min(520px, calc(100vw - 2rem)); padding: 0; display: none; flex-direction: column; overflow: hidden; }
+dialog.sheet[open] { display: flex; }
+.sheet-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  padding: 0.9rem 1.1rem; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--bg-surface);
+}
+.sheet-body { overflow-y: auto; padding: 0.4rem 1.1rem 1.2rem; display: flex; flex-direction: column; }
+.set-group { display: flex; flex-direction: column; gap: 0.6rem; padding: 0.9rem 0; border-bottom: 1px solid var(--border); }
+.set-group:last-child { border-bottom: 0; }
+.set-group h3 { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-secondary); }
+.set-group > .btn, .set-buttons .btn { justify-content: flex-start; }
+.set-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+.set-buttons label.btn { cursor: pointer; }
+.theme-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+.theme-opt {
+  display: flex; align-items: center; gap: 0.6rem; text-align: left; cursor: pointer;
+  padding: 0.6rem; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--bg-surface-2); color: var(--text-primary);
+}
+.theme-opt[aria-checked="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.theme-opt .sub { display: block; }
+.theme-sw { display: inline-flex; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-strong); flex-shrink: 0; }
+.theme-sw i { width: 12px; height: 28px; display: block; }
+
+/* Atalhos para as seções (só em telas estreitas) */
+.jump { display: none; gap: 0.4rem; overflow-x: auto; scrollbar-width: none; margin: -0.4rem 0; }
+.jump::-webkit-scrollbar { display: none; }
+.jump a {
+  flex-shrink: 0; text-decoration: none; font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);
+  padding: 0.35rem 0.75rem; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-surface);
+}
+.jump a:active { background: var(--accent-soft); color: var(--accent); }
+#secResumo, #secEvolucao, #secSites, #secPaginas, #secHorarios, #breakdowns { scroll-margin-top: 72px; }
+.segmented button { white-space: nowrap; }
+.bd-tabs { display: none; }
+
+@media (max-width: 900px) {
+  .jump { display: flex; }
+}
+
+@media (max-width: 640px) {
+  /* Topo compacto: só ícones */
+  .topbar-inner { flex-wrap: nowrap; padding: 0.55rem 0.8rem; gap: 0.5rem; }
+  .brand { flex: 1; }
+  .brand .logo { width: 32px; height: 32px; }
+  .brand-title { font-size: 0.95rem; }
+  .brand-sub { max-width: none; font-size: 0.72rem; }
+  .actions { flex-wrap: nowrap; gap: 0.35rem; }
+  .actions .btn-label { display: none; }
+  .actions .btn { width: 40px; height: 40px; padding: 0; }
+
+  .container { padding: 0.75rem; gap: 0.9rem; }
+  .card { padding: 0.9rem; border-radius: 12px; }
+
+  /* Filtros: período ocupa a largura toda, site embaixo */
+  .filters { padding: 0.7rem; gap: 0.6rem; }
+  .filter-group { width: 100%; }
+  .filter-label { display: none; }
+  .segmented { width: 100%; }
+  .segmented button { flex: 1; padding: 0.45rem 0.2rem; font-size: 0.8rem; }
+  #siteSelect { width: 100%; }
+  #customRange { display: grid; grid-template-columns: 1fr auto 1fr; gap: 0.4rem; width: 100%; }
+  #customRange.hidden { display: none; }
+  #customRange .btn { grid-column: 1 / -1; }
+
+  .alert { font-size: 0.78rem; padding: 0.5rem 0.6rem; }
+  .alert code { word-break: break-all; }
+
+  /* KPIs em 2 colunas, mais baixos */
+  .kpis { grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+  .kpi { padding: 0.7rem 0.8rem; border-radius: 12px; gap: 0.2rem; }
+  .kpi:last-child { grid-column: 1 / -1; }
+  .kpi-label { font-size: 0.66rem; }
+  .kpi-value { font-size: 1.35rem; }
+  .kpi-foot { font-size: 0.7rem; flex-wrap: wrap; gap: 0.25rem; }
+
+  .card-tools { width: 100%; }
+  .card-tools .segmented { width: 100%; }
+  #pathSearch { min-width: 0 !important; width: 100%; }
+
+  /* Tabelas viram cartões: nada de rolar para o lado */
+  .table-wrap { overflow-x: visible; }
+  table.data thead { display: none; }
+  table.data, table.data tbody { display: block; }
+  table.data tr { display: grid; gap: 0.15rem 0.6rem; padding: 0.65rem 0.2rem; border-bottom: 1px solid var(--border); }
+  table.data td { display: block; padding: 0; border: 0; text-align: left; }
+  table.data tbody tr:hover td { background: none; }
+  table.data tr.selected { background: var(--accent-soft); border-radius: 8px; }
+  table.data td[data-label]::before { content: attr(data-label) " "; color: var(--text-muted); font-size: 0.72rem; }
+  table.data td.empty { text-align: center; }
+
+  #sitesTable tr {
+    grid-template-columns: 1fr 1fr auto;
+    grid-template-areas: "site site total" "trend trend delta" "share share share" "pages events last";
+  }
+  #sitesTable .c-site { grid-area: site; min-width: 0; }
+  #sitesTable .c-total { grid-area: total; font-size: 1.05rem; text-align: right; }
+  #sitesTable .c-trend { grid-area: trend; }
+  #sitesTable .c-delta { grid-area: delta; align-self: center; text-align: right; }
+  #sitesTable .c-share { grid-area: share; }
+  #sitesTable .c-pages, #sitesTable .c-events, #sitesTable .c-last { font-size: 0.78rem; text-align: left; }
+  #sitesTable .c-pages { grid-area: pages; }
+  #sitesTable .c-events { grid-area: events; }
+  #sitesTable .c-last { grid-area: last; text-align: right; }
+  #sitesTable .c-trend svg { width: 100%; max-width: 160px; }
+
+  #pathsTable tr {
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "path count" "site type" "bar bar";
+  }
+  #pathsTable .c-path { grid-area: path; min-width: 0; }
+  #pathsTable .c-count { grid-area: count; text-align: right; }
+  #pathsTable .c-site { grid-area: site; font-size: 0.78rem; }
+  #pathsTable .c-type { grid-area: type; text-align: right; }
+  #pathsTable .c-bar { grid-area: bar; }
+
+  /* Mapa de calor cabe na tela */
+  .heat-scroll { overflow-x: visible; }
+  .heat { min-width: 0; grid-template-columns: 26px repeat(24, 1fr); gap: 1px; }
+  .heat-c { height: 16px; border-radius: 2px; }
+  .heat-h { font-size: 0; }
+  .heat-h:nth-child(3n+2)::after { content: attr(data-h); font-size: 0.55rem; }
+  .heat-d { font-size: 0.64rem; }
+
+  .desk-only { display: none; }
+
+  /* Detalhamentos: abas, um cartão por vez */
+  .bd-tabs { display: flex; overflow-x: auto; scrollbar-width: none; }
+  .bd-tabs::-webkit-scrollbar { display: none; }
+  .bd-tabs button { flex: 0 0 auto; padding: 0.45rem 0.7rem; }
+  #breakdowns > .card { display: none; }
+  #breakdowns > .card.bd-active { display: flex; }
+  #breakdowns { gap: 0.6rem; }
+
+  /* Ajustes sobem de baixo, ocupando a largura */
+  dialog.sheet {
+    width: 100vw; max-width: 100vw; max-height: 88vh; margin: auto 0 0 0;
+    border-radius: 16px 16px 0 0; border-bottom: 0;
+  }
+  .set-buttons { grid-template-columns: 1fr; }
+  .toast-area { bottom: 0.6rem; }
+}

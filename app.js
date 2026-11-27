@@ -19,12 +19,12 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.3.0';
+  const APP_VERSION = '2.4.0';
   const THEMES = [
-    { id: 'meia-noite', label: 'Tema: Meia-noite' },
-    { id: 'grafite', label: 'Tema: Grafite' },
-    { id: 'claro', label: 'Tema: Claro' },
-    { id: 'papel', label: 'Tema: Papel' },
+    { id: 'meia-noite', label: 'Tema: Meia-noite', name: 'Meia-noite', desc: 'escuro azulado', sw: ['#0b1120', '#121a2b', '#4da3ff'] },
+    { id: 'grafite', label: 'Tema: Grafite', name: 'Grafite', desc: 'escuro neutro', sw: ['#0b0b0b', '#191919', '#2fcf8f'] },
+    { id: 'claro', label: 'Tema: Claro', name: 'Claro', desc: 'claro neutro', sw: ['#f3f5f8', '#ffffff', '#1f6fd1'] },
+    { id: 'papel', label: 'Tema: Papel', name: 'Papel', desc: 'claro quente', sw: ['#efe9dd', '#fbf8f1', '#b4532a'] },
   ];
   const THEME_COLOR = { 'meia-noite': '#0b1120', grafite: '#0b0b0b', claro: '#f3f5f8', papel: '#efe9dd' };
   const KEY = {
@@ -141,6 +141,9 @@
     return step * p;
   }
 
+  // Linhas por vez na lista de páginas/eventos: menos no celular, onde cada linha vira um cartão.
+  const pageSize = () => (window.matchMedia && matchMedia('(max-width: 640px)').matches ? 10 : 25);
+
   /* ------------------------------------------------------------------------
      Estado
      ------------------------------------------------------------------------ */
@@ -170,7 +173,7 @@
     site: 'ALL',
     pathType: 'all',
     pathQuery: '',
-    pathLimit: 25,
+    pathLimit: 25, // ajustado no início conforme a tela
     sitesSort: { key: 'total', dir: -1 },
     pathsSort: { key: 'count', dir: -1 },
     sitePrefs: readJSON(localStorage, KEY.sitePrefs, {}),
@@ -1026,8 +1029,9 @@
       : '';
 
     const width = Math.max(320, box.clientWidth || 800);
-    const height = 280;
-    const pad = { top: 14, right: 16, bottom: 30, left: 52 };
+    const narrow = width < 560;
+    const height = narrow ? 220 : 280;
+    const pad = { top: 14, right: narrow ? 8 : 16, bottom: 30, left: narrow ? 40 : 52 };
     const pw = width - pad.left - pad.right;
     const ph = height - pad.top - pad.bottom;
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
@@ -1050,7 +1054,7 @@
       out += `<line x1="${pad.left}" x2="${width - pad.right}" y1="${yy}" y2="${yy}" style="stroke:${t === 0 ? 'var(--axis)' : 'var(--grid)'};stroke-width:1" />`;
       out += `<text x="${pad.left - 8}" y="${yy + 4}" text-anchor="end" class="num" style="fill:var(--text-muted);font-size:10px">${fmt(v)}</text>`;
     }
-    const every = Math.max(1, Math.ceil(n / 8));
+    const every = Math.max(1, Math.ceil(n / (narrow ? 4 : 8)));
     xs.forEach((xv, i) => {
       if (i % every !== 0 && i !== n - 1) return;
       if (i === n - 1 && i % every !== 0 && (n - 1) % every < every / 2) return; // evita rótulo colado
@@ -1160,15 +1164,15 @@
       const link = s.origin ? ` <a href="${esc(s.origin)}" target="_blank" rel="noopener noreferrer" title="Abrir no GoatCounter" aria-label="Abrir ${esc(siteName(s))} no GoatCounter">↗</a>` : '';
       const loading = !d && !s.error ? '<div class="skeleton" style="width:60px;margin-left:auto"></div>' : null;
       return `<tr class="clickable${state.site === s.code ? ' selected' : ''}" data-code="${esc(s.code)}">
-        <td><div class="site-cell"><span class="dot" style="background:${s.color}"></span>${esc(siteName(s))}${link}</div>
+        <td class="c-site"><div class="site-cell"><span class="dot" style="background:${s.color}"></span>${esc(siteName(s))}${link}</div>
           ${alias ? `<div class="sub mono">${esc(s.code)}</div>` : ''}${status ? `<div>${status}</div>` : ''}</td>
-        <td>${sparkline(s, range.keys)}</td>
-        <td class="right num">${loading || fmt(d?.pages)}</td>
-        <td class="right num">${loading || fmt(d?.events)}</td>
-        <td class="right num"><strong>${loading || fmt(d?.total)}</strong></td>
-        <td>${d && grand ? `<div class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${Math.max(1.5, (d.total / grand) * 100).toFixed(2)}%;background:${s.color}"></div></div><span class="muted num" style="min-width:3.4em;text-align:right;font-size:0.76rem">${pctFmt((d.total / grand) * 100)}</span></div>` : ''}</td>
-        <td class="right">${delta ? `<span class="delta ${delta.cls}">${esc(delta.text)}</span>` : ''}</td>
-        <td class="muted">${!s.receivedData ? 'nunca' : esc(relDay(last))}</td>
+        <td class="c-trend">${sparkline(s, range.keys)}</td>
+        <td class="right num c-pages" data-label="Visitas">${loading || fmt(d?.pages)}</td>
+        <td class="right num c-events" data-label="Eventos">${loading || fmt(d?.events)}</td>
+        <td class="right num c-total"><strong>${loading || fmt(d?.total)}</strong></td>
+        <td class="c-share">${d && grand ? `<div class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${Math.max(1.5, (d.total / grand) * 100).toFixed(2)}%;background:${s.color}"></div></div><span class="muted num" style="min-width:3.4em;text-align:right;font-size:0.76rem">${pctFmt((d.total / grand) * 100)}</span></div>` : ''}</td>
+        <td class="right c-delta">${delta ? `<span class="delta ${delta.cls}">${esc(delta.text)}</span>` : ''}</td>
+        <td class="muted c-last" data-label="Último">${!s.receivedData ? 'nunca' : esc(relDay(last))}</td>
       </tr>`;
     }).join('');
   }
@@ -1216,11 +1220,11 @@
     body.innerHTML = list.slice(0, state.pathLimit).map((p) => {
       const pct = (p.count / scopeTotal) * 100;
       return `<tr>
-        <td><span class="site-cell"><span class="dot" style="background:${p.site.color}"></span>${esc(siteName(p.site))}</span></td>
-        <td><div class="path">${esc(p.path || '/')}</div>${p.title && p.title !== p.path ? `<div class="sub">${esc(p.title)}</div>` : ''}</td>
-        <td><span class="pill">${p.event ? 'Evento' : 'Página'}</span></td>
-        <td class="right num"><strong>${fmt(p.count)}</strong></td>
-        <td><div class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, (p.count / max) * 100).toFixed(1)}%;background:${p.site.color}"></div></div><span class="muted num" style="min-width:3.2em;text-align:right;font-size:0.76rem">${pctFmt(pct)}</span></div></td>
+        <td class="c-site"><span class="site-cell"><span class="dot" style="background:${p.site.color}"></span>${esc(siteName(p.site))}</span></td>
+        <td class="c-path"><div class="path">${esc(p.path || '/')}</div>${p.title && p.title !== p.path ? `<div class="sub">${esc(p.title)}</div>` : ''}</td>
+        <td class="c-type"><span class="pill">${p.event ? 'Evento' : 'Página'}</span></td>
+        <td class="right num c-count"><strong>${fmt(p.count)}</strong></td>
+        <td class="c-bar"><div class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, (p.count / max) * 100).toFixed(1)}%;background:${p.site.color}"></div></div><span class="muted num" style="min-width:3.2em;text-align:right;font-size:0.76rem">${pctFmt(pct)}</span></div></td>
       </tr>`;
     }).join('');
     const more = $('pathsMore');
@@ -1244,7 +1248,7 @@
     }
     const max = Math.max(1, ...m.flat());
     let html = '<div></div>';
-    for (let h = 0; h < 24; h++) html += `<div class="heat-h">${pad2(h)}</div>`;
+    for (let h = 0; h < 24; h++) html += `<div class="heat-h" data-h="${pad2(h)}h">${pad2(h)}</div>`;
     for (const dow of HEAT_ORDER) {
       html += `<div class="heat-d">${WEEKDAYS[dow]}</div>`;
       for (let h = 0; h < 24; h++) {
@@ -1351,6 +1355,7 @@
     document.documentElement.setAttribute('data-theme', theme);
     document.querySelector('meta[name="theme-color"]').setAttribute('content', THEME_COLOR[theme]);
     document.querySelectorAll('[data-theme-select]').forEach((s) => { s.value = theme; });
+    document.querySelectorAll('#themeGrid [data-theme-id]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.themeId === theme)));
     try { localStorage.setItem(KEY.theme, theme); } catch { /* ignora */ }
     if (state.mode !== 'none') renderTimeline();
   }
@@ -1790,15 +1795,32 @@
     dailyTimer = setInterval(maybeAutoRefresh, every * 60 * 1000);
   }
 
+  function openSettings() {
+    const live = state.mode === 'live';
+    const days = state.prefs.days === 'custom' ? 'período personalizado' : Number(state.prefs.days) === 1 ? 'hoje' : `${state.prefs.days} dias`;
+    $('dataInfo').textContent = live
+      ? (state.lastUpdated ? `Dados guardados de ${whenText(state.lastUpdated)} (${days}).` : 'Ainda não há dados guardados para este período.')
+      : state.mode === 'demo' ? 'Modo demonstração: dados fictícios, nada é baixado.' : 'Snapshot importado: os dados não são atualizados.';
+    const v = vaultRead();
+    $('accountInfo').textContent = live
+      ? `Conta ${state.base?.code || ''}${v ? ` · usuário ${v.user}` : ''}. A chave da API fica cifrada com a sua senha.`
+      : 'Você não entrou com uma conta.';
+    $('lockBtn').textContent = live ? 'Bloquear (pede a senha de novo)' : 'Sair para a tela de entrada';
+    $('forgetMenuBtn').classList.toggle('hidden', !v);
+    $('staleSelect').value = String(state.prefs.staleMin);
+    $('staleWarn').classList.toggle('hidden', !(state.prefs.staleMin && state.prefs.staleMin <= LOW_STALE_MIN));
+    $('appVersion2').textContent = `v${APP_VERSION}`;
+    applyTheme(document.documentElement.getAttribute('data-theme'));
+    $('settingsDialog').showModal();
+  }
+
   function onStaleChange(min) {
     state.prefs.staleMin = min;
     savePrefs();
     setupAutoRefresh();
-    if (min && min <= LOW_STALE_MIN) {
-      toast(`Atenção: atualizar a cada ${staleLabel(min)} gasta bem mais chamadas. O GoatCounter bloqueia por alguns minutos quem passa de ~500 chamadas, somando todos os aparelhos e abas da sua internet. Se aparecer o aviso de limite, aumente o tempo.`, null, 12000);
-    } else {
-      toast(min ? `Os dados serão atualizados sozinhos quando tiverem mais de ${staleLabel(min)}.` : 'Atualização automática desligada: os dados só mudam quando você clicar em Atualizar.', null, 5000);
-    }
+    // O aviso de risco fica visível dentro dos Ajustes enquanto o tempo for curto.
+    $('staleWarn').classList.toggle('hidden', !(min && min <= LOW_STALE_MIN));
+    toast(min ? `Atualização automática: quando os dados tiverem mais de ${staleLabel(min)}.` : 'Atualização automática desligada: os dados só mudam quando você tocar em Atualizar.', null, 3500);
     maybeAutoRefresh();
   }
 
@@ -1867,7 +1889,7 @@
   }
 
   function periodChanged() {
-    state.pathLimit = 25;
+    state.pathLimit = pageSize();
     savePrefs();
     syncPeriodUi();
     if (state.mode === 'snapshot') { renderAll(); return; }
@@ -1884,7 +1906,7 @@
 
     // Atualização automática: tempo de expiração dos dados guardados
     const stale = $('staleSelect');
-    stale.innerHTML = STALE_OPTIONS.map((o) => `<option value="${o.min}">Auto: ${esc(o.label)}${o.min === DEFAULT_STALE_MIN ? ' (padrão)' : ''}${o.min && o.min <= LOW_STALE_MIN ? ' ⚠' : ''}</option>`).join('');
+    stale.innerHTML = STALE_OPTIONS.map((o) => `<option value="${o.min}">${esc(o.label)}${o.min === DEFAULT_STALE_MIN ? ' (recomendado)' : ''}${o.min && o.min <= LOW_STALE_MIN ? ' ⚠ pode bloquear' : ''}</option>`).join('');
     stale.value = String(state.prefs.staleMin);
     stale.addEventListener('change', () => onStaleChange(Number(stale.value)));
 
@@ -1908,25 +1930,36 @@
     // Topo
     $('refreshBtn').addEventListener('click', () => refresh(true));
 
-    const menuBtn = $('menuBtn');
-    const menu = $('menuList');
-    const closeMenu = () => { menu.classList.add('hidden'); menuBtn.setAttribute('aria-expanded', 'false'); };
-    menuBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const open = menu.classList.toggle('hidden') === false;
-      menuBtn.setAttribute('aria-expanded', String(open));
+    // Detalhamentos em abas no celular (um cartão por vez)
+    $('bdTabs').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-bd-tab]');
+      if (!b) return;
+      document.querySelectorAll('#bdTabs [data-bd-tab]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+      document.querySelectorAll('#breakdowns > .card').forEach((c) => c.classList.toggle('bd-active', c.querySelector('[data-bd]')?.dataset.bd === b.dataset.bdTab));
     });
-    document.addEventListener('click', (e) => { if (!menu.contains(e.target)) closeMenu(); });
-    menu.addEventListener('click', (e) => {
+
+    // Ajustes (folha de baixo no celular, janela no computador)
+    const sheet = $('settingsDialog');
+    $('settingsBtn').addEventListener('click', openSettings);
+    $('settingsClose').addEventListener('click', () => sheet.close());
+    sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); }); // toque fora fecha
+    $('themeGrid').innerHTML = THEMES.map((t) => `<button type="button" role="radio" class="theme-opt" data-theme-id="${t.id}" aria-checked="false">
+        <span class="theme-sw" aria-hidden="true">${t.sw.map((c) => `<i style="background:${c}"></i>`).join('')}</span>
+        <span><strong>${esc(t.name)}</strong><span class="sub">${esc(t.desc)}</span></span></button>`).join('');
+    $('themeGrid').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-theme-id]');
+      if (b) applyTheme(b.dataset.themeId);
+    });
+    sheet.addEventListener('click', (e) => {
       const action = e.target.closest('[data-action]')?.dataset.action;
       if (!action) return;
-      closeMenu();
+      sheet.close();
       if (action === 'sites') openSitesDialog();
       else if (action === 'export-json') exportJson();
       else if (action === 'export-csv') exportCsv();
-      else if (action === 'print') window.print();
+      else if (action === 'print') setTimeout(() => window.print(), 100);
       else if (action === 'clear-cache') { cacheClear(); lastForced = 0; toast('Dados guardados apagados; buscando de novo.'); refresh(true); }
-      else if (action === 'lock') lock('Painel bloqueado.', { kind: 'info' });
+      else if (action === 'lock') lock(state.mode === 'live' ? 'Painel bloqueado.' : '', { kind: 'info' });
       else if (action === 'forget') {
         lock('', { mode: 'unlock' });
         if (vaultRead()) $('forgetConfirm').classList.remove('hidden');
@@ -1934,7 +1967,7 @@
     });
     $('importInput').addEventListener('change', (e) => {
       const f = e.target.files[0];
-      closeMenu();
+      sheet.close();
       if (f) importJson(f);
       e.target.value = '';
     });
@@ -1965,7 +1998,7 @@
       state.prefs.customEnd = e;
       periodChanged();
     });
-    $('siteSelect').addEventListener('change', (e) => { state.site = e.target.value; state.pathLimit = 25; renderAll(); });
+    $('siteSelect').addEventListener('change', (e) => { state.site = e.target.value; state.pathLimit = pageSize(); renderAll(); });
     $('compareToggle').addEventListener('change', (e) => { state.prefs.compare = e.target.checked; savePrefs(); renderTimeline(); });
     document.querySelectorAll('#metricSeg button').forEach((b) => b.addEventListener('click', () => {
       state.prefs.metric = b.dataset.metric;
@@ -1989,7 +2022,7 @@
       const code = e.target.closest('tr[data-code]')?.dataset.code;
       if (!code) return;
       state.site = state.site === code ? 'ALL' : code;
-      state.pathLimit = 25;
+      state.pathLimit = pageSize();
       renderAll();
     });
     const sortable = (tableId, sortState, render) => {
@@ -2006,12 +2039,12 @@
     // Páginas e eventos
     document.querySelectorAll('#typeSeg button').forEach((b) => b.addEventListener('click', () => {
       state.pathType = b.dataset.type;
-      state.pathLimit = 25;
+      state.pathLimit = pageSize();
       document.querySelectorAll('#typeSeg button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
       renderPaths();
     }));
-    $('pathSearch').addEventListener('input', debounce((e) => { state.pathQuery = e.target.value; state.pathLimit = 25; renderPaths(); }, 150));
-    $('pathsMore').addEventListener('click', () => { state.pathLimit += 25; renderPaths(); });
+    $('pathSearch').addEventListener('input', debounce((e) => { state.pathQuery = e.target.value; state.pathLimit = pageSize(); renderPaths(); }, 150));
+    $('pathsMore').addEventListener('click', () => { state.pathLimit += pageSize(); renderPaths(); });
 
     // Diálogo de sites
     $('sitesSave').addEventListener('click', saveSitesDialog);
@@ -2025,7 +2058,6 @@
 
     // Teclado: R atualiza, Esc fecha o menu
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closeMenu();
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
       if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'r' || e.key === 'R') && state.mode !== 'none') {
         e.preventDefault();
@@ -2044,6 +2076,7 @@
      ------------------------------------------------------------------------ */
   function init() {
     $('appVersion').textContent = `v${APP_VERSION}`;
+    state.pathLimit = pageSize();
     bindUi();
     applyTheme(document.documentElement.getAttribute('data-theme'));
     syncPeriodUi();

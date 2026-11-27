@@ -1,6 +1,6 @@
 # Histórico da conversa: GoatCounter Hub
 
-Registro da conversa que levou às versões 2.0.0 a 2.3.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
+Registro da conversa que levou às versões 2.0.0 a 2.4.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
 
 > Nenhuma chave da API foi registrada aqui. Durante os testes, a chave ficou num arquivo local (`C:\Users\ederd\.gc_token`) e nunca apareceu na conversa. Apague esse arquivo quando não precisar mais dele, e apague a chave no GoatCounter se ela foi criada só para os testes.
 
@@ -386,6 +386,49 @@ Opções avaliadas:
 - Na conta: um aparelho com 15 min gasta umas 160 requisições por hora, longe do limite. Mas 3 aparelhos e algumas abas com 15 min, mais os detalhamentos e cliques em "Atualizar", chegam perto das 500 numa janela curta.
 - **Se bloquear,** o painel mostra os dados guardados, avisa o tempo de espera, para de chamar a API e tenta de novo sozinho.
 - **Recomendação:** 1 dia, ou entre 1 e 6 horas se quiser números mais frescos. Para algo pontual, use o botão Atualizar.
+
+---
+
+## 11. Tela de Ajustes e análise de usabilidade no celular (v2.4.0)
+
+**Pedido:** juntar as opções (tempo de atualização, tema e outras) numa tela de Ajustes, que aparece depois de entrar. Analisar a usabilidade, principalmente no celular, onde o painel estava difícil de ver.
+
+### Diagnóstico no celular (390 × 844, tamanho de iPhone)
+| Problema | Medida antes |
+|---|---|
+| Topo fixo com 4 controles (Atualizar, Auto, Tema, Mais) | 166 px fixos, cerca de 20% da tela |
+| Período em botões que quebravam a linha ("7 / dias") | filtros com 186 px |
+| 5 indicadores um embaixo do outro | 683 px |
+| Tabela de sites mais larga que a tela, cortando Visitas e Total | 812 px de largura, rolagem lateral |
+| Tabela de páginas e mapa de calor com rolagem lateral | 530 px e 620 px |
+| Página muito longa | 6.059 px de altura |
+
+### O que mudou
+- **Topo:** só o botão **Atualizar** e o botão **⚙ Ajustes**. No celular aparecem só os ícones, com 40 px de toque. A altura caiu de 166 para 60 px.
+- **Ajustes:** no celular é uma folha que sobe de baixo; no computador é uma janela central. Fecha com ✕, com Esc ou tocando fora. Seções:
+  - **Aparência:** os 4 temas como cartões, com amostra das cores.
+  - **Atualização dos dados:**
+    - a data dos dados guardados e o tempo de atualização automática;
+    - uma explicação curta;
+    - o **aviso de bloqueio, visível enquanto o tempo for 15 ou 30 min**;
+    - o botão "Apagar dados guardados e baixar de novo".
+  - **Gráfico:** "Mostrar o período anterior", que saiu da barra de filtros.
+  - **Sites:** renomear ou ocultar.
+  - **Exportar e importar:** CSV, JSON, importar snapshot e imprimir.
+  - **App:** instalar como app e a versão.
+  - **Conta:** conta e usuário, "Bloquear" e "Remover conta deste aparelho". Em demonstração vira "Sair para a tela de entrada".
+- **Filtros no celular:** o período ocupa a largura toda sem quebrar a linha ("Personalizado" virou "Outro"), com o seletor de site embaixo. A altura caiu de 186 para 111 px.
+- **Atalhos de seção** (Resumo, Evolução, Sites, Páginas, Horários, Detalhes): uma faixa rolável que aparece em telas de até 900 px.
+- **Indicadores** em 2 colunas no celular: de 683 para 349 px.
+- **Tabelas viram cartões no celular**, sem rolagem lateral:
+  - **site:** nome, total, tendência, variação, fatia e, na última linha, visitas, eventos e último registro;
+  - **página:** rota, contagem, site, tipo e barra.
+- **Páginas e eventos:** no celular mostram 10 por vez, em vez de 25.
+- **Mapa de calor** cabe na tela, com rótulos de hora a cada 3 h.
+- **Detalhamentos em abas no celular** (Telas, Sistemas, Navegadores, Países, Origens, Campanhas), um por vez: de 1.257 para 260 px.
+- **Gráfico de evolução:** mais baixo no celular (220 px) e com menos rótulos de data.
+
+**Resultado:** a página no celular caiu de **6.059 para 3.971 px** de altura, sem nenhuma rolagem lateral. No computador, o layout continua o mesmo, com o topo mais limpo.
 
 ---
 

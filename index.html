@@ -133,29 +133,14 @@
       </div>
 
       <div class="actions">
-        <button id="refreshBtn" class="btn" title="Buscar dados novos no GoatCounter e guardar (tecla R). Sem clicar, atualiza sozinho uma vez por dia.">
-          <svg id="refreshIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
-          Atualizar
+        <button id="refreshBtn" class="btn" title="Buscar dados novos no GoatCounter e guardar (tecla R)" aria-label="Atualizar dados">
+          <svg id="refreshIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span class="btn-label">Atualizar</span>
         </button>
-        <select id="staleSelect" class="control" aria-label="Atualizar sozinho quando os dados tiverem mais de"
-                title="Atualizar sozinho quando os dados guardados tiverem mais que este tempo. Tempos curtos gastam mais chamadas da API e podem causar bloqueio temporário."></select>
-        <select id="themeSelect" class="control" aria-label="Tema" data-theme-select></select>
-        <button id="installBtn" class="btn btn-primary hidden">Instalar app</button>
-        <div class="menu">
-          <button id="menuBtn" class="btn" aria-haspopup="true" aria-expanded="false" aria-controls="menuList">Mais ▾</button>
-          <div id="menuList" class="menu-list hidden" role="menu">
-            <button type="button" role="menuitem" data-action="sites">Gerenciar sites…</button>
-            <hr />
-            <button type="button" role="menuitem" data-action="export-json">Exportar snapshot (JSON)</button>
-            <button type="button" role="menuitem" data-action="export-csv">Exportar rotas e eventos (CSV)</button>
-            <label role="menuitem">Importar snapshot (JSON)<input id="importInput" type="file" accept=".json,application/json" hidden /></label>
-            <button type="button" role="menuitem" data-action="print">Imprimir / salvar PDF</button>
-            <hr />
-            <button type="button" role="menuitem" data-action="clear-cache">Apagar dados guardados e baixar de novo</button>
-            <button type="button" role="menuitem" data-action="lock">Bloquear (pede a senha de novo)</button>
-            <button type="button" role="menuitem" data-action="forget">Remover conta deste navegador</button>
-          </div>
-        </div>
+        <button id="settingsBtn" class="btn" aria-haspopup="dialog" aria-controls="settingsDialog" title="Ajustes (tema, atualização automática, exportar, conta)" aria-label="Abrir ajustes">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="btn-label">Ajustes</span>
+        </button>
       </div>
     </div>
     <div class="progress-line" aria-hidden="true"><div id="progressBar"></div></div>
@@ -171,7 +156,7 @@
           <button type="button" data-days="7" aria-pressed="false">7 dias</button>
           <button type="button" data-days="30" aria-pressed="true">30 dias</button>
           <button type="button" data-days="90" aria-pressed="false">90 dias</button>
-          <button type="button" data-days="custom" aria-pressed="false">Personalizado</button>
+          <button type="button" data-days="custom" aria-pressed="false" title="Período personalizado">Outro</button>
         </div>
         <span id="customRange" class="filter-group hidden">
           <input id="customStart" class="control" type="date" aria-label="Data inicial" />
@@ -183,17 +168,19 @@
       <div class="filter-group">
         <span class="filter-label">Site</span>
         <select id="siteSelect" class="control" aria-label="Filtrar por site"></select>
-        <label class="check" title="Mostra o período anterior no gráfico de evolução">
-          <input id="compareToggle" type="checkbox" checked /> Comparar com período anterior
-        </label>
       </div>
     </section>
+
+    <!-- Atalhos para as seções (útil no celular, onde a página é longa) -->
+    <nav class="jump" aria-label="Ir para a seção">
+      <a href="#secResumo">Resumo</a><a href="#secEvolucao">Evolução</a><a href="#secSites">Sites</a><a href="#secPaginas">Páginas</a><a href="#secHorarios">Horários</a><a href="#breakdowns">Detalhes</a>
+    </nav>
 
     <!-- Alertas (sites novos, sites sem dados, quedas fortes, atualização do app) -->
     <section id="alerts" class="alerts" aria-live="polite"></section>
 
     <!-- KPIs -->
-    <section class="kpis" aria-label="Indicadores">
+    <section class="kpis" id="secResumo" aria-label="Indicadores">
       <article class="kpi">
         <span class="kpi-label">Visitas</span>
         <span class="kpi-value num" id="kpiPages">–</span>
@@ -222,7 +209,7 @@
     </section>
 
     <!-- Evolução -->
-    <section class="card">
+    <section class="card" id="secEvolucao">
       <div class="card-head">
         <div>
           <h2 class="card-title">Evolução no período</h2>
@@ -241,11 +228,11 @@
     </section>
 
     <!-- Sites da conta (com a fatia de cada um no total) -->
-    <section class="card">
+    <section class="card" id="secSites">
       <div class="card-head">
         <div>
           <h2 class="card-title">Sites da conta</h2>
-          <p class="card-sub">Clique em um site para filtrar o painel. Clique no título da coluna para ordenar.</p>
+          <p class="card-sub">Toque em um site para filtrar o painel.<span class="desk-only"> Clique no título da coluna para ordenar.</span></p>
         </div>
         <span class="card-sub" id="sitesCount"></span>
       </div>
@@ -269,7 +256,7 @@
     </section>
 
     <!-- Rotas e eventos -->
-    <section class="card">
+    <section class="card" id="secPaginas">
       <div class="card-head">
         <div>
           <h2 class="card-title">Páginas e eventos mais usados</h2>
@@ -304,7 +291,7 @@
     </section>
 
     <!-- Mapa de calor -->
-    <section class="card">
+    <section class="card" id="secHorarios">
       <div class="card-head">
         <div>
           <h2 class="card-title">Horários de uso (dia da semana × hora)</h2>
@@ -323,7 +310,15 @@
 
     <!-- Detalhamentos -->
     <section class="grid-3" id="breakdowns">
-      <article class="card"><div><h2 class="card-title">Telas e dispositivos</h2><p class="card-sub">Tamanho da tela</p></div><div class="bars" data-bd="sizes"></div></article>
+      <div id="bdTabs" class="segmented bd-tabs" role="group" aria-label="Detalhamento">
+        <button type="button" data-bd-tab="sizes" aria-pressed="true">Telas</button>
+        <button type="button" data-bd-tab="systems" aria-pressed="false">Sistemas</button>
+        <button type="button" data-bd-tab="browsers" aria-pressed="false">Navegadores</button>
+        <button type="button" data-bd-tab="locations" aria-pressed="false">Países</button>
+        <button type="button" data-bd-tab="toprefs" aria-pressed="false">Origens</button>
+        <button type="button" data-bd-tab="campaigns" aria-pressed="false">Campanhas</button>
+      </div>
+      <article class="card bd-active"><div><h2 class="card-title">Telas e dispositivos</h2><p class="card-sub">Tamanho da tela</p></div><div class="bars" data-bd="sizes"></div></article>
       <article class="card"><div><h2 class="card-title">Sistemas</h2><p class="card-sub">Sistema operacional</p></div><div class="bars" data-bd="systems"></div></article>
       <article class="card"><div><h2 class="card-title">Navegadores</h2><p class="card-sub">Navegador usado</p></div><div class="bars" data-bd="browsers"></div></article>
       <article class="card"><div><h2 class="card-title">Países</h2><p class="card-sub">Localização aproximada</p></div><div class="bars" data-bd="locations"></div></article>
@@ -336,6 +331,69 @@
     <span><span id="netDot" class="net-dot"></span><span id="netText">Online</span></span>
     <span>GoatCounter Hub <span id="appVersion"></span> · dados da API <code>/api/v0</code></span>
   </footer>
+
+  <!-- Ajustes: tema, atualização automática, gráfico, sites, exportar, app e conta -->
+  <dialog id="settingsDialog" class="sheet" aria-labelledby="settingsTitle">
+    <div class="sheet-head">
+      <h2 id="settingsTitle" class="card-title">Ajustes</h2>
+      <button type="button" id="settingsClose" class="btn btn-ghost btn-icon" aria-label="Fechar ajustes">✕</button>
+    </div>
+    <div class="sheet-body">
+      <section class="set-group">
+        <h3>Aparência</h3>
+        <div id="themeGrid" class="theme-grid" role="radiogroup" aria-label="Tema"></div>
+      </section>
+
+      <section class="set-group">
+        <h3>Atualização dos dados</h3>
+        <p class="hint" id="dataInfo"></p>
+        <div class="field">
+          <label for="staleSelect">Atualizar sozinho quando os dados tiverem mais de</label>
+          <select id="staleSelect" class="control"></select>
+        </div>
+        <p class="hint">Fora isso, os dados só mudam quando você toca em <strong>Atualizar</strong>. Os dados ficam guardados neste aparelho e abrem na hora.</p>
+        <div id="staleWarn" class="alert alert-warn hidden" role="note">
+          <strong>Tempo curto pode bloquear.</strong> Cada atualização faz de 15 a 21 chamadas à API, e o GoatCounter bloqueia por alguns minutos quem passa de ~500 chamadas, somando <strong>todos os aparelhos e abas da sua internet</strong>. Se aparecer o aviso de limite, escolha um tempo maior.
+        </div>
+        <button type="button" class="btn" data-action="clear-cache">Apagar dados guardados e baixar de novo</button>
+      </section>
+
+      <section class="set-group">
+        <h3>Gráfico</h3>
+        <label class="check"><input id="compareToggle" type="checkbox" checked /> Mostrar o período anterior (linha tracejada)</label>
+      </section>
+
+      <section class="set-group">
+        <h3>Sites</h3>
+        <button type="button" class="btn" data-action="sites">Renomear ou ocultar sites…</button>
+      </section>
+
+      <section class="set-group">
+        <h3>Exportar e importar</h3>
+        <div class="set-buttons">
+          <button type="button" class="btn" data-action="export-csv">Rotas e eventos (CSV)</button>
+          <button type="button" class="btn" data-action="export-json">Snapshot (JSON)</button>
+          <label class="btn">Importar snapshot<input id="importInput" type="file" accept=".json,application/json" hidden /></label>
+          <button type="button" class="btn" data-action="print">Imprimir / PDF</button>
+        </div>
+      </section>
+
+      <section class="set-group">
+        <h3>App</h3>
+        <button id="installBtn" type="button" class="btn btn-primary hidden">Instalar como app</button>
+        <p class="hint">GoatCounter Hub <span id="appVersion2"></span></p>
+      </section>
+
+      <section class="set-group">
+        <h3>Conta</h3>
+        <p class="hint" id="accountInfo"></p>
+        <div class="set-buttons">
+          <button type="button" class="btn" data-action="lock" id="lockBtn">Bloquear (pede a senha de novo)</button>
+          <button type="button" class="btn btn-danger" data-action="forget" id="forgetMenuBtn">Remover conta deste aparelho</button>
+        </div>
+      </section>
+    </div>
+  </dialog>
 
   <!-- Gerenciar sites -->
   <dialog id="sitesDialog" aria-labelledby="sitesDialogTitle">
