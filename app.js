@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.2.0';
+  const APP_VERSION = '2.3.0';
   const THEMES = [
     { id: 'meia-noite', label: 'Tema: Meia-noite' },
     { id: 'grafite', label: 'Tema: Grafite' },
@@ -46,7 +46,16 @@
   //   - a pessoa clica em "Atualizar";
   //   - os dados guardados têm mais de 1 dia (ou, em "Hoje", são de outro dia);
   //   - ainda não há dados guardados para o período escolhido.
-  const STALE_MS = 24 * 60 * 60 * 1000;
+  // Tempo até os dados guardados "vencerem" e o painel buscar de novo sozinho. A pessoa escolhe no
+  // topo ("Auto: …"). Valores em minutos; 0 = nunca (só no botão Atualizar).
+  const STALE_OPTIONS = [
+    { min: 15, label: '15 min' }, { min: 30, label: '30 min' }, { min: 60, label: '1 hora' },
+    { min: 180, label: '3 horas' }, { min: 360, label: '6 horas' }, { min: 720, label: '12 horas' },
+    { min: 1440, label: '1 dia' }, { min: 4320, label: '3 dias' }, { min: 10080, label: '7 dias' },
+    { min: 0, label: 'nunca (só manual)' },
+  ];
+  const DEFAULT_STALE_MIN = 1440;
+  const LOW_STALE_MIN = 30; // a partir daqui (para baixo) o painel avisa sobre o limite da API
   const MIN_FORCE_GAP_MS = 60 * 1000; // "Atualizar" vai à API no máximo 1x por minuto
   const KEEP_MS = 45 * 24 * 60 * 60 * 1000; // apaga dados guardados há mais de 45 dias
   const RATE_KEY = 'gch_rate_until';
@@ -156,6 +165,7 @@
       customEnd: savedPrefs.customEnd || '',
       metric: savedPrefs.metric || 'total',
       compare: savedPrefs.compare ?? true,
+      staleMin: STALE_OPTIONS.some((o) => o.min === savedPrefs.staleMin) ? savedPrefs.staleMin : DEFAULT_STALE_MIN,
     },
     site: 'ALL',
     pathType: 'all',
@@ -208,11 +218,14 @@
 
   /** Dados guardados precisam ser buscados de novo? (mais de 1 dia, ou "Hoje" de outro dia) */
   function isStale(meta) {
-    if (!meta) return true;
-    if (Date.now() - meta.at > STALE_MS) return true;
+    if (!meta) return true; // nada guardado para este período: precisa baixar
+    const min = state.prefs.staleMin;
+    if (!min) return false; // "nunca": só no botão Atualizar
+    if (Date.now() - meta.at > min * 60 * 1000) return true;
     if (Number(state.prefs.days) === 1 && dayKey(new Date(meta.at)) !== dayKey(new Date())) return true;
     return false;
   }
+  const staleLabel = (min) => STALE_OPTIONS.find((o) => o.min === min)?.label || '';
 
   function whenText(d) {
     if (!d) return '';
@@ -1768,7 +1781,25 @@
   let dailyTimer = null;
   function setupAutoRefresh() {
     clearInterval(dailyTimer);
-    dailyTimer = setInterval(maybeAutoRefresh, 30 * 60 * 1000);
+    $('staleSelect').value = String(state.prefs.staleMin);
+    const min = state.prefs.staleMin;
+    if (!min) return;
+    // Confere com frequência proporcional ao tempo escolhido (entre 5 e 30 min). Conferir não gasta
+    // chamadas: só olha a data dos dados guardados.
+    const every = Math.min(30, Math.max(5, Math.round(min / 3)));
+    dailyTimer = setInterval(maybeAutoRefresh, every * 60 * 1000);
+  }
+
+  function onStaleChange(min) {
+    state.prefs.staleMin = min;
+    savePrefs();
+    setupAutoRefresh();
+    if (min && min <= LOW_STALE_MIN) {
+      toast(`Atenção: atualizar a cada ${staleLabel(min)} gasta bem mais chamadas. O GoatCounter bloqueia por alguns minutos quem passa de ~500 chamadas, somando todos os aparelhos e abas da sua internet. Se aparecer o aviso de limite, aumente o tempo.`, null, 12000);
+    } else {
+      toast(min ? `Os dados serão atualizados sozinhos quando tiverem mais de ${staleLabel(min)}.` : 'Atualização automática desligada: os dados só mudam quando você clicar em Atualizar.', null, 5000);
+    }
+    maybeAutoRefresh();
   }
 
   /* ------------------------------------------------------------------------
@@ -1850,6 +1881,12 @@
       sel.value = document.documentElement.getAttribute('data-theme');
       sel.addEventListener('change', () => applyTheme(sel.value));
     });
+
+    // Atualização automática: tempo de expiração dos dados guardados
+    const stale = $('staleSelect');
+    stale.innerHTML = STALE_OPTIONS.map((o) => `<option value="${o.min}">Auto: ${esc(o.label)}${o.min === DEFAULT_STALE_MIN ? ' (padrão)' : ''}${o.min && o.min <= LOW_STALE_MIN ? ' ⚠' : ''}</option>`).join('');
+    stale.value = String(state.prefs.staleMin);
+    stale.addEventListener('change', () => onStaleChange(Number(stale.value)));
 
     // Entrada
     $('setupForm').addEventListener('submit', handleSetup);

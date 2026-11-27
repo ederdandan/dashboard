@@ -3,7 +3,7 @@
 // - Nunca intercepta a API do GoatCounter: os dados vêm sempre da rede (e do cache do próprio app).
 // - Versão nova: fica esperando até a pessoa tocar em "Atualizar agora" (mensagem SKIP_WAITING).
 //   Para publicar uma versão nova, mude CACHE_VERSION.
-const CACHE_VERSION = 'gch-v2.2.0';
+const CACHE_VERSION = 'gch-v2.3.0';
 const SHELL = [
   './',
   './index.html',

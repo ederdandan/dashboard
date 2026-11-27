@@ -1,6 +1,6 @@
 # Histórico da conversa: GoatCounter Hub
 
-Registro da conversa que levou às versões 2.0.0 a 2.2.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
+Registro da conversa que levou às versões 2.0.0 a 2.3.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
 
 > Nenhuma chave da API foi registrada aqui. Durante os testes, a chave ficou num arquivo local (`C:\Users\ederd\.gc_token`) e nunca apareceu na conversa. Apague esse arquivo quando não precisar mais dele, e apague a chave no GoatCounter se ela foi criada só para os testes.
 
@@ -358,6 +358,34 @@ Opções avaliadas:
 | Reabrir com dados de 2 dias atrás | atualizou sozinho e guardou |
 
 > Os dados de estatística guardados não são cifrados, só a chave da API é. Outros apps em `ederdandan.github.io` conseguiriam ler esses números, mas não a chave.
+
+---
+
+## 10. Tempo de expiração configurável (v2.3.0)
+
+**Pedido:** deixar o tempo de expiração dos dados guardados como uma opção, explicando o risco de bloqueio com tempos muito baixos.
+
+### Como ficou
+- Novo seletor no topo: **"Auto: …"**. Ele define com que idade os dados guardados vencem e o painel busca de novo sozinho.
+  - Opções: 15 min ⚠, 30 min ⚠, 1 hora, 3 horas, 6 horas, 12 horas, **1 dia (padrão)**, 3 dias, 7 dias e **nunca** (só manual).
+  - A escolha fica salva no navegador (`gch_prefs.staleMin`).
+- Ao escolher 15 ou 30 minutos, aparece um aviso sobre o limite da API.
+- Em "nunca", o painel só busca dados novos no botão Atualizar. A exceção é um período que ainda não tem dados guardados.
+- Em "Hoje", os dados também vencem quando o dia muda, exceto em "nunca".
+- A checagem de vencimento roda a cada 5 a 30 min, proporcional ao tempo escolhido, e não gasta chamadas: só olha a data dos dados guardados.
+
+### Por que um tempo baixo pode causar bloqueio
+- Cada atualização completa faz cerca de **15 a 21 chamadas** à API. Com a checagem de CORS que o navegador faz antes de cada uma, são **30 a 40 requisições**.
+- O GoatCounter bloqueia por alguns minutos (cerca de 7 no teste) quando passam de **~500 requisições numa janela de poucos minutos, por IP**.
+- O limite é da **internet inteira**, não do aparelho. Somam:
+  - o celular e o computador na mesma rede;
+  - várias abas abertas do painel;
+  - os detalhamentos (6 chamadas por site);
+  - os cliques em "Atualizar";
+  - cada período diferente aberto (7, 30 ou 90 dias), que tem a sua própria carga.
+- Na conta: um aparelho com 15 min gasta umas 160 requisições por hora, longe do limite. Mas 3 aparelhos e algumas abas com 15 min, mais os detalhamentos e cliques em "Atualizar", chegam perto das 500 numa janela curta.
+- **Se bloquear,** o painel mostra os dados guardados, avisa o tempo de espera, para de chamar a API e tenta de novo sozinho.
+- **Recomendação:** 1 dia, ou entre 1 e 6 horas se quiser números mais frescos. Para algo pontual, use o botão Atualizar.
 
 ---
 
