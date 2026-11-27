@@ -1,6 +1,6 @@
 # Histórico da conversa: GoatCounter Hub
 
-Registro da conversa que levou às versões 2.0.0 a 2.5.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
+Registro da conversa que levou às versões 2.0.0 a 2.6.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
 
 > Nenhuma chave da API foi registrada aqui. Durante os testes, a chave ficou num arquivo local (`C:\Users\ederd\.gc_token`) e nunca apareceu na conversa. Apague esse arquivo quando não precisar mais dele, e apague a chave no GoatCounter se ela foi criada só para os testes.
 
@@ -464,6 +464,43 @@ Durante o prazo, a senha não está protegendo a chave da API neste aparelho. Um
 | Gesto de arrastar (eventos de toque) | "Solte para atualizar" e depois atualizou os dados, continuando conectado |
 | Bloquear e recarregar | pediu a senha |
 | Escolher "não" e recarregar | pediu a senha |
+
+Depois da publicação, o usuário confirmou no celular que arrastar para atualizar não pede mais a senha. No primeiro teste, a versão nova ainda estava sendo publicada.
+
+> Entre as versões 2.5.0 e 2.6.0 entrou o commit `5dbe514`, de outra sessão: métricas de uso anônimas do próprio painel (site `goatcounter-hub`), por um script local `analytics.js`, sem `count.js` externo.
+
+---
+
+## 13. Avisos no sininho (v2.6.0)
+
+**Pedido:**
+- os avisos estavam empurrando o conteúdo do painel para baixo; eles devem ficar num canto, para quem quiser ver;
+- um aviso já visto ou fechado não deve aparecer de novo.
+
+### Como ficou
+- **Sininho 🔔 no topo**, entre Atualizar e Ajustes. O número sobre ele mostra só os avisos **novos**: em amarelo para atenção, em vermelho para erro ou limite da API. Sem avisos novos, não aparece número.
+- **Os avisos saíram do corpo da página.** No celular, os indicadores agora começam logo abaixo dos filtros.
+- **Painel de avisos:** no celular é uma folha que sobe de baixo; no computador é uma janela.
+  - Os avisos novos ficam em cima.
+  - Os **já vistos** ficam no fim, mais apagados, sob "Já vistos".
+  - Botão "Fechar todos".
+- **Visto:** abrir o painel marca como vistos os avisos da lista. Eles param de contar no sininho, mas continuam no painel para consulta.
+- **Fechado (✕):** o aviso some de vez, mesmo recarregando ou reabrindo o app.
+- Os avisos vistos e fechados ficam guardados no navegador (`gch_alerts`, os 300 mais recentes) e são apagados com "Remover conta".
+- **Um problema novo do mesmo tipo volta a avisar:**
+  - um novo bloqueio da API;
+  - uma queda em outro dia ou período;
+  - sites sem registros em outro período.
+  
+  Fechar um desses avisos não esconde os próximos.
+- No celular, o título "GoatCounter Hub" ficou numa linha só, para caber com os três botões.
+
+### Teste (celular, modo demonstração)
+| Situação | Resultado |
+|---|---|
+| Aviso novo | sininho com "1" |
+| Abrir o painel e recarregar | sininho sem número; o aviso fica em "Já vistos" |
+| Fechar no ✕ e recarregar | painel vazio: "Nenhum aviso. Tudo certo por aqui." |
 
 ---
 

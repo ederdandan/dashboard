@@ -576,3 +576,21 @@ html, body { overscroll-behavior-y: contain; }
 .pull.ready { color: var(--accent); border-color: var(--accent); }
 .pull .pull-icon { display: inline-block; transition: transform 0.15s; }
 .pull.ready .pull-icon { transform: rotate(180deg); }
+
+/* Sininho de avisos (v2.6) */
+.bell { position: relative; }
+.badge-count {
+  position: absolute; top: -6px; right: -6px; min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 999px; font-size: 0.68rem; font-weight: 800; line-height: 18px; text-align: center;
+  background: var(--warn); color: #1a1200; border: 2px solid var(--bg-surface);
+}
+.badge-count.badge-count-bad { background: var(--bad); color: #fff; }
+.alert-seen { opacity: 0.6; }
+.alerts-sep { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-top: 0.4rem; }
+@media (max-width: 640px) {
+  /* Título numa linha só, mesmo com 3 botões no topo */
+  .brand { min-width: 0; }
+  .brand > div:last-child { min-width: 0; }
+  .brand-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 0.9rem; gap: 0.35rem; }
+  .brand-title .badge { font-size: 0.6rem; padding: 0.05rem 0.35rem; }
+}

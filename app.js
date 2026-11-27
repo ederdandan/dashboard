@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.5.1';
+  const APP_VERSION = '2.6.0';
   const THEMES = [
     { id: 'meia-noite', label: 'Tema: Meia-noite', name: 'Meia-noite', desc: 'escuro azulado', sw: ['#0b1120', '#121a2b', '#4da3ff'] },
     { id: 'grafite', label: 'Tema: Grafite', name: 'Grafite', desc: 'escuro neutro', sw: ['#0b0b0b', '#191919', '#2fcf8f'] },
@@ -166,7 +166,9 @@
     childWarning: null,
     newSites: [],
     removedSites: [],
-    dismissed: new Set(),
+    // Avisos fechados (✕) não voltam; avisos já vistos não contam no sininho. Guardados no navegador.
+    dismissed: new Set(readJSON(localStorage, 'gch_alerts', {}).dismissed || []),
+    seen: new Set(readJSON(localStorage, 'gch_alerts', {}).seen || []),
     errors: [],
     prefs: {
       days: savedPrefs.days ?? 30,
@@ -901,7 +903,7 @@
     for (const code of state.removedSites) add(`rm:${code}`, 'warn', `O site <strong>${esc(code)}</strong> não aparece mais na conta.`);
     if (state.rateLimited && state.mode === 'live') {
       const sec = rateWaitSec();
-      add('rate', 'warn', `<strong>Limite de uso da API do GoatCounter atingido.</strong> Ele soma todos os aparelhos da sua internet (cerca de 500 chamadas a cada poucos minutos). ${state.sites.some((s) => s.data) ? 'Mostrando os últimos dados salvos. ' : ''}${sec ? `O painel tenta de novo sozinho em ${esc(waitText(sec))}.` : 'Tentando de novo…'}`);
+      add(`rate:${Math.round(rateUntil / 60000)}`, 'warn', `<strong>Limite de uso da API do GoatCounter atingido.</strong> Ele soma todos os aparelhos da sua internet (cerca de 500 chamadas a cada poucos minutos). ${state.sites.some((s) => s.data) ? 'Mostrando os últimos dados salvos. ' : ''}${sec ? `O painel tenta de novo sozinho em ${esc(waitText(sec))}.` : 'Tentando de novo…'}`);
     }
     for (const e of state.errors) add(`err:${e}`, 'error', esc(e));
 
@@ -918,17 +920,45 @@
           if (longRange) zero.push(s);
         } else if (s.data && s.data.prevTotal >= 20 && s.data.total < s.data.prevTotal * 0.5) {
           const d = deltaInfo(s.data.total, s.data.prevTotal);
-          add(`drop:${s.code}`, 'warn', `<strong>${esc(siteName(s))}</strong> caiu ${esc(d.text)} em relação ao período anterior.`);
+          add(`drop:${s.code}:${rangeId()}:${state.lastUpdated ? dayKey(state.lastUpdated) : ''}`, 'warn', `<strong>${esc(siteName(s))}</strong> caiu ${esc(d.text)} em relação ao período anterior.`);
         }
       }
       if (zero.length) {
-        add(`zero:${zero.map((s) => s.code).join(',')}`, 'warn', `Sem registros neste período: ${zero.map((s) => `<strong>${esc(siteName(s))}</strong>`).join(', ')}.`);
+        add(`zero:${zero.map((s) => s.code).join(',')}:${rangeId()}`, 'warn', `Sem registros neste período: ${zero.map((s) => `<strong>${esc(siteName(s))}</strong>`).join(', ')}.`);
       }
     }
 
-    $('alerts').innerHTML = items
-      .map((a) => `<div class="alert alert-${a.kind} alert-row" data-alert="${esc(a.id)}"><span>${a.html}</span><button type="button" class="btn btn-ghost btn-sm" data-dismiss="${esc(a.id)}" aria-label="Dispensar aviso">✕</button></div>`)
-      .join('');
+    state.alertItems = items;
+    const fresh = items.filter((a) => !state.seen.has(a.id));
+    const old = items.filter((a) => state.seen.has(a.id));
+    const row = (a, isOld) => `<div class="alert alert-${a.kind} alert-row${isOld ? ' alert-seen' : ''}" data-alert="${esc(a.id)}"><span>${a.html}</span><button type="button" class="btn btn-ghost btn-sm" data-dismiss="${esc(a.id)}" aria-label="Fechar aviso" title="Fechar (não aparece mais)">✕</button></div>`;
+    $('alerts').innerHTML = items.length
+      ? `${fresh.map((a) => row(a, false)).join('')}${old.length ? `<p class="alerts-sep">Já vistos</p>${old.map((a) => row(a, true)).join('')}` : ''}`
+      : '<p class="empty">Nenhum aviso. Tudo certo por aqui.</p>';
+    $('alertsClearAll').classList.toggle('hidden', !items.length);
+
+    // Sininho: só conta os avisos que a pessoa ainda não viu.
+    const badge = $('alertsBadge');
+    badge.textContent = fresh.length > 9 ? '9+' : String(fresh.length);
+    badge.classList.toggle('hidden', !fresh.length);
+    badge.classList.toggle('badge-count-bad', fresh.some((a) => a.kind === 'error' || a.id.startsWith('rate:')));
+    $('alertsBtn').setAttribute('aria-label', fresh.length ? `Avisos: ${fresh.length} novo${fresh.length === 1 ? '' : 's'}` : 'Avisos');
+  }
+
+  function saveAlerts() {
+    // Guarda só os mais recentes, para a lista não crescer sem fim.
+    writeJSON(localStorage, 'gch_alerts', { dismissed: [...state.dismissed].slice(-300), seen: [...state.seen].slice(-300) });
+  }
+
+  function openAlerts() {
+    renderAlerts();
+    $('alertsDialog').showModal();
+    // Abriu o painel: tudo o que está na lista passa a contar como visto.
+    for (const a of state.alertItems || []) state.seen.add(a.id);
+    saveAlerts();
+    const badge = $('alertsBadge');
+    badge.classList.add('hidden');
+    $('alertsBtn').setAttribute('aria-label', 'Avisos');
   }
 
   function aggregate(sites) {
@@ -1508,7 +1538,6 @@
     state.removedSites = [];
     state.errors = [];
     state.childWarning = null;
-    state.dismissed.clear();
     state.site = 'ALL';
     state.loading = false;
   }
@@ -1615,6 +1644,9 @@
   }
 
   function forgetAccount() {
+    state.dismissed.clear();
+    state.seen.clear();
+    try { localStorage.removeItem('gch_alerts'); } catch { /* ignora */ }
     vaultForget();
     cacheClear();
     try { localStorage.removeItem(KEY.sitesCache); } catch { /* ignora */ }
@@ -2139,11 +2171,23 @@
       renderTimeline();
     }));
 
-    // Alertas
+    // Avisos: sininho no topo abre o painel
+    $('alertsBtn').addEventListener('click', openAlerts);
+    $('alertsClose').addEventListener('click', () => $('alertsDialog').close());
+    $('alertsDialog').addEventListener('click', (e) => { if (e.target === $('alertsDialog')) $('alertsDialog').close(); });
+    $('alertsClearAll').addEventListener('click', () => {
+      for (const a of state.alertItems || []) { state.dismissed.add(a.id); state.seen.add(a.id); }
+      state.newSites = [];
+      state.removedSites = [];
+      saveAlerts();
+      renderAlerts();
+    });
     $('alerts').addEventListener('click', (e) => {
       const id = e.target.closest('[data-dismiss]')?.dataset.dismiss;
       if (!id) return;
       state.dismissed.add(id);
+      state.seen.add(id);
+      saveAlerts();
       if (id.startsWith('new:')) state.newSites = state.newSites.filter((c) => `new:${c}` !== id);
       if (id.startsWith('rm:')) state.removedSites = state.removedSites.filter((c) => `rm:${c}` !== id);
       renderAlerts();

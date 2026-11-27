@@ -138,6 +138,11 @@
           <svg id="refreshIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
           <span class="btn-label">Atualizar</span>
         </button>
+        <button id="alertsBtn" class="btn bell" aria-haspopup="dialog" aria-controls="alertsDialog" title="Avisos" aria-label="Avisos">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          <span class="btn-label">Avisos</span>
+          <span id="alertsBadge" class="badge-count hidden" aria-hidden="true">0</span>
+        </button>
         <button id="settingsBtn" class="btn" aria-haspopup="dialog" aria-controls="settingsDialog" title="Ajustes (tema, atualização automática, exportar, conta)" aria-label="Abrir ajustes">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span class="btn-label">Ajustes</span>
@@ -176,9 +181,6 @@
     <nav class="jump" aria-label="Ir para a seção">
       <a href="#secResumo">Resumo</a><a href="#secEvolucao">Evolução</a><a href="#secSites">Sites</a><a href="#secPaginas">Páginas</a><a href="#secHorarios">Horários</a><a href="#breakdowns">Detalhes</a>
     </nav>
-
-    <!-- Alertas (sites novos, sites sem dados, quedas fortes, atualização do app) -->
-    <section id="alerts" class="alerts" aria-live="polite"></section>
 
     <!-- KPIs -->
     <section class="kpis" id="secResumo" aria-label="Indicadores">
@@ -332,6 +334,19 @@
     <span><span id="netDot" class="net-dot"></span><span id="netText">Online</span></span>
     <span>GoatCounter Hub <span id="appVersion"></span> · dados da API <code>/api/v0</code></span>
   </footer>
+
+  <!-- Avisos (sininho): sites novos, sites sem dados, quedas fortes, limite da API, erros -->
+  <dialog id="alertsDialog" class="sheet" aria-labelledby="alertsTitle">
+    <div class="sheet-head">
+      <h2 id="alertsTitle" class="card-title">Avisos</h2>
+      <button type="button" id="alertsClose" class="btn btn-ghost btn-icon" aria-label="Fechar avisos">✕</button>
+    </div>
+    <div class="sheet-body">
+      <p class="hint" style="padding-top:0.6rem;">Toque em ✕ para fechar um aviso de vez. Os que você já viu ficam no fim da lista e não contam no sininho.</p>
+      <div id="alerts" class="alerts" style="padding:0.6rem 0;"></div>
+      <button type="button" id="alertsClearAll" class="btn hidden">Fechar todos</button>
+    </div>
+  </dialog>
 
   <!-- Ajustes: tema, atualização automática, gráfico, sites, exportar, app e conta -->
   <dialog id="settingsDialog" class="sheet" aria-labelledby="settingsTitle">
