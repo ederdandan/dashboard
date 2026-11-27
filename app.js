@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.5.0';
+  const APP_VERSION = '2.5.1';
   const THEMES = [
     { id: 'meia-noite', label: 'Tema: Meia-noite', name: 'Meia-noite', desc: 'escuro azulado', sw: ['#0b1120', '#121a2b', '#4da3ff'] },
     { id: 'grafite', label: 'Tema: Grafite', name: 'Grafite', desc: 'escuro neutro', sw: ['#0b0b0b', '#191919', '#2fcf8f'] },
