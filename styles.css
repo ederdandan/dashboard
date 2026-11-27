@@ -180,14 +180,17 @@ a { color: var(--accent); }
 
 /* ---------- Login ---------- */
 .login {
-  position: fixed; inset: 0; z-index: 80; overflow-y: auto;
-  display: flex; align-items: center; justify-content: center; padding: 1.25rem;
+  /* margin:auto no cartão centraliza quando cabe e deixa rolar quando não cabe (celular);
+     align-items:center cortava o topo do cartão em telas baixas. */
+  position: fixed; inset: 0; z-index: 80; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  display: flex; padding: 1.25rem;
   background:
     radial-gradient(circle at 15% 10%, var(--accent-soft), transparent 45%),
     radial-gradient(circle at 85% 90%, var(--accent-soft), transparent 45%),
     var(--bg-app);
 }
 .login-card {
+  margin: auto;
   width: 100%; max-width: 440px; display: flex; flex-direction: column; gap: 1.1rem;
   padding: 1.6rem; border-radius: 16px; border: 1px solid var(--border);
   background: var(--bg-surface); box-shadow: var(--shadow);
@@ -198,6 +201,15 @@ a { color: var(--accent); }
 .pass-wrap { position: relative; display: flex; }
 .pass-wrap .control { width: 100%; padding-right: 2.6rem; }
 .pass-wrap button { position: absolute; right: 4px; top: 4px; bottom: 4px; }
+/* Chave da API: campo de texto com os caracteres escondidos, para o gerenciador de senhas
+   não confundir a chave com a senha do painel. */
+.masked { -webkit-text-security: disc; text-security: disc; }
+@media (max-width: 480px) {
+  .login { padding: 0.75rem; }
+  .login-card { padding: 1.15rem; gap: 0.9rem; }
+  /* 16px evita o zoom automático do iPhone ao tocar no campo */
+  .control { font-size: 16px; }
+}
 
 .alert {
   padding: 0.6rem 0.8rem; border-radius: 8px; font-size: 0.82rem;

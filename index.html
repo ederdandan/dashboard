@@ -43,12 +43,12 @@
         <p class="hint">A chave da API está guardada <strong>cifrada</strong> neste navegador. Entre com o seu usuário e a sua senha para destravar.</p>
         <div class="field">
           <label for="unlockUser">Usuário</label>
-          <input id="unlockUser" class="control" type="text" autocomplete="username" spellcheck="false" required />
+          <input id="unlockUser" class="control" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required />
         </div>
         <div class="field">
           <label for="unlockPass">Senha</label>
           <div class="pass-wrap">
-            <input id="unlockPass" class="control" type="password" autocomplete="current-password" required />
+            <input id="unlockPass" class="control" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required />
             <button type="button" class="btn btn-ghost btn-sm" data-toggle-pass="unlockPass" aria-label="Mostrar ou ocultar a senha">ver</button>
           </div>
         </div>
@@ -78,7 +78,7 @@
         <div class="field">
           <label for="loginToken">Chave da API (token)</label>
           <div class="pass-wrap">
-            <input id="loginToken" class="control" type="password" autocomplete="off" spellcheck="false"
+            <input id="loginToken" class="control masked" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true"
                    placeholder="Cole o token criado em Usuário → API" required />
             <button type="button" class="btn btn-ghost btn-sm" data-toggle-pass="loginToken" aria-label="Mostrar ou ocultar a chave">ver</button>
           </div>
@@ -87,19 +87,19 @@
 
         <div class="field">
           <label for="setupUser">Usuário</label>
-          <input id="setupUser" class="control" type="text" autocomplete="username" spellcheck="false" maxlength="40" required />
+          <input id="setupUser" class="control" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="40" required />
         </div>
         <div class="field">
           <label for="setupPass">Senha</label>
           <div class="pass-wrap">
-            <input id="setupPass" class="control" type="password" autocomplete="new-password" minlength="8" required />
+            <input id="setupPass" class="control" type="password" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" minlength="8" required />
             <button type="button" class="btn btn-ghost btn-sm" data-toggle-pass="setupPass" aria-label="Mostrar ou ocultar a senha">ver</button>
           </div>
           <span class="hint">Mínimo de 8 caracteres. Prefira uma frase, ex.: "cafe-forte-na-varanda". Não há como recuperar a senha.</span>
         </div>
         <div class="field">
           <label for="setupPass2">Confirme a senha</label>
-          <input id="setupPass2" class="control" type="password" autocomplete="new-password" required />
+          <input id="setupPass2" class="control" type="password" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" required />
         </div>
 
         <div class="login-actions">
@@ -139,9 +139,9 @@
         </button>
         <select id="autoRefresh" class="control" aria-label="Atualização automática" title="Atualização automática">
           <option value="0">Auto: desligado</option>
-          <option value="5">Auto: 5 min</option>
           <option value="15">Auto: 15 min</option>
           <option value="30">Auto: 30 min</option>
+          <option value="60">Auto: 1 hora</option>
         </select>
         <select id="themeSelect" class="control" aria-label="Tema" data-theme-select></select>
         <button id="installBtn" class="btn btn-primary hidden">Instalar app</button>

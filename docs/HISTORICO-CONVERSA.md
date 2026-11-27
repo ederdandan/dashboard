@@ -1,6 +1,6 @@
 # Histórico da conversa: GoatCounter Hub
 
-Registro da conversa que levou às versões 2.0.0 e 2.1.0 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
+Registro da conversa que levou às versões 2.0.0, 2.1.0 e 2.1.1 do painel, em 27/11/2026. Cada seção traz o pedido, o que foi analisado ou testado e o que foi decidido.
 
 > Nenhuma chave da API foi registrada aqui. Durante os testes, a chave ficou num arquivo local (`C:\Users\ederd\.gc_token`) e nunca apareceu na conversa. Apague esse arquivo quando não precisar mais dele, e apague a chave no GoatCounter se ela foi criada só para os testes.
 
@@ -274,6 +274,54 @@ Opções avaliadas:
 - Senha errada e usuário errado foram recusados com "Usuário ou senha incorretos.".
 - A senha certa destravou. O usuário é aceito com qualquer combinação de maiúsculas e espaços (`TESTE ` = `teste`).
 - "Bloquear" e "Esqueci a senha" funcionaram, e o cofre foi apagado ao final do teste.
+
+---
+
+## 8. Publicação e o problema do "parou de funcionar" (v2.1.1)
+
+**Pedido:** subir na `main` para testar. O commit foi `a87a714`, e o usuário ativou o GitHub Pages em `https://ederdandan.github.io/dashboard/`.
+
+**Relato:** "acessei a primeira vez, desloguei e não funciona mais; no celular também não consegui".
+
+### Causa principal: limite da API por IP
+- Além dos 4 req/s documentados, a API do GoatCounter tem um limite que não aparece na documentação: **500 chamadas por janela de alguns minutos, contadas por IP**.
+  - Resposta: `X-Rate-Limit-Limit: 500`, `Retry-After: 412`, corpo "rate limited exceeded; try again in 6m52s".
+  - Todos os aparelhos da mesma internet somam (computador e celular).
+- Cada chamada com token gera antes uma checagem de CORS (`OPTIONS`), que também conta no limite.
+- Uma carga completa da v2.1.0 fazia cerca de 65 chamadas (cerca de 130 contando as checagens):
+  - 1 chamada para a lista de sites;
+  - 3 por site (total, período anterior e rotas);
+  - 6 de detalhamento por site.
+  
+  Quatro cargas bastavam para esgotar o limite.
+- Com o limite estourado, o GoatCounter responde 429 **até na checagem de CORS**. O navegador então acusa erro de rede, e o painel mostrava "Sem conexão com o GoatCounter". Foi isso que impediu entrar de novo, no computador e no celular.
+
+### Correções
+- **Muito menos chamadas:**
+  - o período anterior fica em cache por 12 h, porque é um período fechado;
+  - os detalhamentos só carregam quando a pessoa rola até eles, e ficam em cache por 1 h;
+  - sites que nunca receberam dados não fazem chamadas;
+  - os números principais ficam em cache por 15 min;
+  - a validação do primeiro acesso reaproveita a lista de sites;
+  - "Atualizar" força a rede no máximo 1 vez por minuto;
+  - a atualização automática passou a 15 min, 30 min ou 1 h, e respeita o cache.
+- **Limite tratado:**
+  - quando uma chamada falha por "rede", uma sonda sem token diferencia internet fora do ar de recusa do GoatCounter;
+  - um 429 lê o tempo de espera (`Retry-After` ou o texto da resposta) e trava novas chamadas até lá. A trava fica salva, para recarregar a página não insistir;
+  - aparece o aviso "Limite de uso da API do GoatCounter atingido", com o tempo restante;
+  - o painel mostra os últimos dados salvos, mesmo vencidos, e tenta de novo sozinho no fim do bloqueio.
+- **Primeiro acesso durante o limite:** a chave é salva cifrada sem conferir, com um aviso. Se ela estiver errada, o 401 leva de volta à tela de cadastro.
+- **Celular:**
+  - a tela de entrada cortava o topo em telas baixas, sem permitir rolar até ele. Agora o cartão centraliza quando cabe e rola quando não cabe;
+  - os campos usam fonte de 16px, para o iPhone não dar zoom ao tocar.
+- **Teclado e gerenciador de senhas:**
+  - usuário e senha sem maiúscula automática nem corretor, que alteravam a senha digitada no celular;
+  - a chave da API virou um campo de texto mascarado, para o gerenciador de senhas não salvar a chave como se fosse a senha do painel.
+
+### Como evitar o limite de vez (opções discutidas)
+1. **Economia de chamadas:** feita na v2.1.1. Resolve o uso normal.
+2. **Snapshot por GitHub Actions:** um robô busca os dados a cada hora e grava um `data.json`. O painel lê esse arquivo, sem chamar a API. O limite deixa de existir para quem olha o painel. Os dados ficam até 1 h atrasados e, num repositório público, ficam públicos.
+3. **Proxy com cache (Cloudflare Worker):** o Worker guarda a chave, chama a API a partir do próprio IP e entrega o mesmo cache para todos os aparelhos. Isso protege o limite da sua internet e os dados continuam privados. É mais uma peça para manter.
 
 ---
 

@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.1.0';
+  const APP_VERSION = '2.1.1';
   const THEMES = [
     { id: 'meia-noite', label: 'Tema: Meia-noite' },
     { id: 'grafite', label: 'Tema: Grafite' },
@@ -37,7 +37,14 @@
     sitesCache: 'gch_sites_cache',
     cache: 'gch_cache',
   };
-  const CACHE_TTL_MS = 10 * 60 * 1000;
+  // A API do GoatCounter tem dois limites: 4 req/s e ~500 chamadas por janela de alguns minutos,
+  // contadas POR IP (todos os aparelhos da mesma rede somam). Cada chamada com token também gera
+  // uma checagem de CORS (OPTIONS) que conta no limite. Por isso o painel economiza chamadas:
+  const CACHE_TTL_MS = 15 * 60 * 1000; // números principais (total + rotas)
+  const PREV_TTL_MS = 12 * 60 * 60 * 1000; // período anterior (já fechado, quase não muda)
+  const BD_TTL_MS = 60 * 60 * 1000; // detalhamentos (telas, sistemas…)
+  const MIN_FORCE_GAP_MS = 60 * 1000; // "Atualizar" no máximo 1x por minuto
+  const RATE_KEY = 'gch_rate_until';
   const MAX_HIT_PAGES = 5; // até 500 rotas/eventos por site
   const SERIES_SLOTS = 8;
   const BREAKDOWNS = ['sizes', 'systems', 'browsers', 'locations', 'toprefs', 'campaigns'];
@@ -144,7 +151,7 @@
       customEnd: savedPrefs.customEnd || '',
       metric: savedPrefs.metric || 'total',
       compare: savedPrefs.compare ?? true,
-      auto: savedPrefs.auto ?? 0,
+      auto: [0, 15, 30, 60].includes(Number(savedPrefs.auto)) ? Number(savedPrefs.auto) : (savedPrefs.auto ? 15 : 0),
     },
     site: 'ALL',
     pathType: 'all',
@@ -214,16 +221,36 @@
   }
 
   /* ------------------------------------------------------------------------
-     Cliente da API com fila (limite oficial: 4 req/s)
+     Cliente da API com fila (4 req/s) e trava de limite (429)
      ------------------------------------------------------------------------ */
   class ApiError extends Error {
-    constructor(status, message) { super(message); this.status = status; }
+    constructor(status, message, retryAfter = 0) { super(message); this.status = status; this.retryAfter = retryAfter; }
+  }
+
+  // Momento até o qual a API recusa chamadas (limite atingido). Fica salvo para valer em
+  // recarregamentos e outras abas: insistir só prolonga o bloqueio.
+  let rateUntil = Number(localStorage.getItem(RATE_KEY)) || 0;
+  function setRateLimited(seconds) {
+    rateUntil = Date.now() + Math.max(30, seconds) * 1000;
+    try { localStorage.setItem(RATE_KEY, String(rateUntil)); } catch { /* ignora */ }
+  }
+  const rateWaitSec = () => Math.max(0, Math.ceil((rateUntil - Date.now()) / 1000));
+  function waitText(sec) {
+    const m = Math.floor(sec / 60);
+    const r = sec % 60;
+    return m ? `${m} min${r ? ` ${r} s` : ''}` : `${r} s`;
+  }
+  function parseRetry(text, res) {
+    const h = Number(res.headers.get('Retry-After') || res.headers.get('X-Rate-Limit-Reset'));
+    if (h > 0) return h;
+    const m = /try again in (?:(\d+)m)?([\d.]+)s/.exec(text || '');
+    return m ? (Number(m[1] || 0) * 60 + Math.ceil(Number(m[2]))) : 120;
   }
 
   class GoatApi {
     constructor(token) {
       this.token = token;
-      this.gap = 290; // ~3,4 req/s
+      this.gap = 300; // ~3,3 req/s
       this.last = 0;
       this.chain = Promise.resolve();
     }
@@ -231,24 +258,40 @@
     get(url) {
       const run = async () => {
         for (let attempt = 0; ; attempt++) {
+          if (rateWaitSec() > 0) {
+            throw new ApiError(429, `limite de uso da API do GoatCounter atingido; tente de novo em ${waitText(rateWaitSec())}`, rateWaitSec());
+          }
           const wait = Math.max(0, this.last + this.gap - Date.now());
           if (wait) await sleep(wait);
           this.last = Date.now();
           let res;
           try {
             res = await fetch(url, {
-              headers: { Authorization: `Bearer ${this.token}`, Accept: 'application/json' },
+              headers: { Authorization: `Bearer ${this.token}` },
               credentials: 'omit',
               cache: 'no-store',
               referrerPolicy: 'no-referrer',
             });
           } catch {
+            // O navegador esconde o motivo. Com o limite estourado, o GoatCounter recusa até a
+            // checagem de CORS e isso parece "sem rede". Uma sonda sem token diferencia os casos.
+            if (!navigator.onLine) throw new ApiError(0, 'sem internet');
+            let reachable = false;
+            try {
+              await fetch(`${new URL(url).origin}/`, { mode: 'no-cors', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
+              reachable = true;
+            } catch { /* fora do ar ou sem rede */ }
+            if (reachable) {
+              setRateLimited(300);
+              throw new ApiError(429, `o GoatCounter recusou as chamadas (limite de uso da API); tente de novo em ${waitText(rateWaitSec())}`, rateWaitSec());
+            }
             throw new ApiError(0, `sem conexão com ${new URL(url).host}`);
           }
-          if (res.status === 429 && attempt < 3) {
-            const reset = Number(res.headers.get('X-Rate-Limit-Reset')) || 1;
-            await sleep(reset * 1000 + 250);
-            continue;
+          if (res.status === 429) {
+            const sec = parseRetry(await res.text().catch(() => ''), res);
+            if (sec <= 3 && attempt < 3) { await sleep(sec * 1000 + 300); continue; } // limite por segundo
+            setRateLimited(sec);
+            throw new ApiError(429, `limite de uso da API do GoatCounter atingido; tente de novo em ${waitText(rateWaitSec())}`, rateWaitSec());
           }
           const type = res.headers.get('content-type') || '';
           if (!res.ok) {
@@ -272,13 +315,14 @@
      Cache local (dados por site e período)
      ------------------------------------------------------------------------ */
   let memCache = readJSON(localStorage, KEY.cache, {});
-  function cacheGet(key) {
+  /** Dado em cache com no máximo `ttl` ms; com ttl = Infinity devolve mesmo vencido. */
+  function cacheGet(key, ttl = CACHE_TTL_MS) {
     const e = memCache[key];
-    return e && Date.now() - e.at < CACHE_TTL_MS ? e.data : null;
+    return e && Date.now() - e.at < ttl ? e.data : null;
   }
   const persistCache = debounce(() => {
     const now = Date.now();
-    for (const k of Object.keys(memCache)) if (now - memCache[k].at > CACHE_TTL_MS * 6) delete memCache[k];
+    for (const k of Object.keys(memCache)) if (now - memCache[k].at > 2 * 24 * 60 * 60 * 1000) delete memCache[k];
     if (!writeJSON(localStorage, KEY.cache, memCache)) {
       memCache = {};
       try { localStorage.removeItem(KEY.cache); } catch { /* ignora */ }
@@ -290,8 +334,12 @@
   /* ------------------------------------------------------------------------
      Leitura dos dados
      ------------------------------------------------------------------------ */
+  // Resposta de /sites da validação no primeiro acesso: reaproveitada para não repetir a chamada.
+  let prefetchedSites = null;
   async function discoverSites(api, base) {
-    const r = await api.get(`${base.origin}/api/v0/sites`);
+    const fresh = prefetchedSites && prefetchedSites.origin === base.origin && Date.now() - prefetchedSites.at < 60000;
+    const r = fresh ? prefetchedSites.data : await api.get(`${base.origin}/api/v0/sites`);
+    prefetchedSites = null;
     const list = (r.sites || []).filter((s) => s && s.code && s.state !== 'd');
     const childWarning = list.length === 1 && list[0].parent ? { code: list[0].code, parent: list[0].parent } : null;
     const sites = list.map((s) => ({
@@ -310,10 +358,7 @@
   async function fetchCore(api, site, range) {
     const o = site.origin;
     const q = `start=${encodeURIComponent(isoHour(range.start))}&end=${encodeURIComponent(isoHour(range.end))}`;
-    const qp = `start=${encodeURIComponent(isoHour(range.prevStart))}&end=${encodeURIComponent(isoHour(range.prevEnd))}`;
-
     const total = await api.get(`${o}/api/v0/stats/total?${q}`);
-    const prev = await api.get(`${o}/api/v0/stats/total?${qp}`);
 
     const paths = [];
     const split = {}; // dia → { p, e }
@@ -341,26 +386,29 @@
       const t = st.daily || 0;
       days[st.day] = { t, p: s ? s.p : t, e: s ? s.e : 0, h: (st.hourly || []).slice(0, 24) };
     }
-    const prevStats = (prev.stats || []).slice().sort((a, b) => a.day.localeCompare(b.day));
-
     const totalAll = total.total || 0;
     const events = total.total_events || 0;
+    return { total: totalAll, events, pages: Math.max(0, totalAll - events), days, paths, truncated };
+  }
+
+  /** Período anterior (para as variações e a linha tracejada). */
+  async function fetchPrev(api, site, range) {
+    const qp = `start=${encodeURIComponent(isoHour(range.prevStart))}&end=${encodeURIComponent(isoHour(range.prevEnd))}`;
+    const prev = await api.get(`${site.origin}/api/v0/stats/total?${qp}`);
+    const prevStats = (prev.stats || []).slice().sort((a, b) => a.day.localeCompare(b.day));
     const prevAll = prev.total || 0;
     const prevEvents = prev.total_events || 0;
     return {
-      total: totalAll,
-      events,
-      pages: Math.max(0, totalAll - events),
       prevTotal: prevAll,
       prevEvents,
       prevPages: Math.max(0, prevAll - prevEvents),
-      days,
-      prevSeries: prevStats.map((s) => s.daily || 0),
+      prevSeries: prevStats.map((st) => st.daily || 0),
       prevHourly: range.hourly && prevStats.length ? (prevStats[prevStats.length - 1].hourly || []).slice(0, 24) : null,
-      paths,
-      truncated,
     };
   }
+
+  const EMPTY_PREV = { prevTotal: 0, prevEvents: 0, prevPages: 0, prevSeries: [], prevHourly: null };
+  const EMPTY_CORE = { total: 0, events: 0, pages: 0, days: {}, paths: [], truncated: false };
 
   function bdLabel(kind, s) {
     if (kind === 'sizes') return SIZE_LABELS[s.id] || s.name || s.id || 'Desconhecido';
@@ -410,17 +458,34 @@
     byId.forEach((s, i) => { s.color = i < SERIES_SLOTS ? `var(--s${i + 1})` : 'var(--s-other)'; });
   }
 
+  let lastForced = 0;
+  let rateRetryTimer = null;
+
   async function loadLive(force) {
     const gen = ++state.gen;
     const range = computeRange();
     const api = state.api;
+    const rk = rangeKey(range);
+    if (force) {
+      if (Date.now() - lastForced < MIN_FORCE_GAP_MS) {
+        force = false; // evita gastar o limite da API com cliques repetidos
+        toast('Dados atualizados há menos de 1 minuto; usando o que já foi baixado.', null, 3000);
+      } else {
+        lastForced = Date.now();
+      }
+    }
     state.loading = true;
     state.errors = [];
+    state.rateLimited = 0;
+    clearTimeout(rateRetryTimer);
     setProgress(0.03);
     renderStatus();
 
+    const keyOf = (site, kind) => `${site.origin}|${rk}|${kind}`;
+    const prevKey = (site) => `${site.origin}|${isoHour(range.prevStart)}|${isoHour(range.prevEnd)}|prev`;
+
     try {
-      // 1. Descobre os sites (sempre na rede; sem rede, usa a última lista).
+      // 1. Descobre os sites (sempre na rede; se falhar, usa a última lista salva).
       let found;
       try {
         found = await discoverSites(api, state.base);
@@ -428,35 +493,51 @@
         trackSiteChanges(state.base.origin, found.sites);
       } catch (e) {
         if (e.status === 401) { tokenRejected(); return; }
+        if (e.status === 429) state.rateLimited = e.retryAfter || rateWaitSec();
         const cached = readJSON(localStorage, KEY.sitesCache, null);
         if (!cached || cached.origin !== state.base.origin) throw e;
         found = cached;
-        state.errors.push(`Lista de sites indisponível (${e.message}); usando a última lista salva.`);
+        if (e.status !== 429) state.errors.push(`Lista de sites indisponível (${e.message}); usando a última lista salva.`);
       }
       if (gen !== state.gen) return;
 
-      const previous = new Map(state.sites.map((s) => [s.code, s]));
+      // 2. Mostra na hora o que houver em cache (mesmo vencido); depois atualiza pela rede.
       state.childWarning = found.childWarning;
       state.sites = found.sites.map((meta) => {
-        const old = previous.get(meta.code);
-        return { ...meta, data: old && old.rangeKey === rangeKey(range) ? old.data : null, breakdown: old && old.rangeKey === rangeKey(range) ? old.breakdown : null, rangeKey: rangeKey(range), error: null };
+        const core = cacheGet(keyOf(meta, 'core'), Infinity);
+        const prev = cacheGet(prevKey(meta), Infinity);
+        return {
+          ...meta,
+          data: core ? { ...EMPTY_PREV, ...core, ...(prev || {}) } : null,
+          breakdown: cacheGet(keyOf(meta, 'bd'), Infinity),
+          rangeKey: rk,
+          error: null,
+        };
       });
       assignColors(state.sites);
       renderAll();
+      if (state.rateLimited) throw new ApiError(429, 'limite', state.rateLimited);
 
       const visible = state.sites.filter((s) => !isHidden(s.code));
-      const steps = visible.length * 2 || 1;
+      // Site que nunca recebeu dados não gasta chamadas: os números são zero.
+      for (const site of visible) if (!site.receivedData) { site.data = { ...EMPTY_CORE, ...EMPTY_PREV }; site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, []])); }
+      const active = visible.filter((s) => s.receivedData);
+      const steps = active.length * 2 || 1;
       let done = 0;
       const tick = () => { done++; setProgress(0.05 + (done / steps) * 0.95); };
 
-      // 2. Números principais de cada site.
-      for (const site of visible) {
-        const key = `${site.origin}|${isoHour(range.start)}|${isoHour(range.end)}|core`;
+      // 3. Números principais + período anterior.
+      for (const site of active) {
         try {
-          site.data = (!force && cacheGet(key)) || await fetchCore(api, site, range);
-          cacheSet(key, site.data);
+          let core = !force && cacheGet(keyOf(site, 'core'));
+          if (!core) { core = await fetchCore(api, site, range); cacheSet(keyOf(site, 'core'), core); }
+          let prev = cacheGet(prevKey(site), PREV_TTL_MS);
+          if (!prev) { prev = await fetchPrev(api, site, range); cacheSet(prevKey(site), prev); }
+          site.data = { ...core, ...prev };
+          site.error = null;
         } catch (e) {
           if (e.status === 401) { tokenRejected(); return; }
+          if (e.status === 429) throw e;
           site.error = e.message;
         }
         if (gen !== state.gen) return;
@@ -464,15 +545,22 @@
         scheduleRender();
       }
 
-      // 3. Detalhamentos (dispositivos, sistemas…), em segundo plano.
-      for (const site of visible) {
+      // 4. Detalhamentos: só quando a seção aparece na tela, com cache de 1 hora.
+      if (!state.breakdownsWanted) {
+        state.lastUpdated = new Date();
+        return;
+      }
+      for (const site of active) {
         if (site.error) { tick(); continue; }
-        const key = `${site.origin}|${isoHour(range.start)}|${isoHour(range.end)}|bd`;
+        if (site.data && site.data.total === 0) { site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, []])); tick(); continue; }
+        const key = keyOf(site, 'bd');
         try {
-          site.breakdown = (!force && cacheGet(key)) || await fetchBreakdown(api, site, range);
-          cacheSet(key, site.breakdown);
+          let bd = cacheGet(key, BD_TTL_MS);
+          if (!bd) { bd = await fetchBreakdown(api, site, range); cacheSet(key, bd); }
+          site.breakdown = bd;
         } catch (e) {
           if (e.status === 401) { tokenRejected(); return; }
+          if (e.status === 429) throw e;
           site.breakdown = Object.fromEntries(BREAKDOWNS.map((k) => [k, null]));
         }
         if (gen !== state.gen) return;
@@ -481,7 +569,14 @@
       }
       state.lastUpdated = new Date();
     } catch (e) {
-      if (gen === state.gen) state.errors.push(`Não foi possível carregar: ${e.message}.`);
+      if (gen !== state.gen) return;
+      if (e.status === 429) {
+        state.rateLimited = e.retryAfter || rateWaitSec() || 120;
+        // Tenta de novo sozinho quando o bloqueio acabar.
+        rateRetryTimer = setTimeout(() => { if (state.mode === 'live') loadLive(false); }, (rateWaitSec() + 3) * 1000);
+      } else {
+        state.errors.push(`Não foi possível carregar: ${e.message}.`);
+      }
     } finally {
       if (gen === state.gen) {
         state.loading = false;
@@ -489,6 +584,20 @@
         renderAll();
       }
     }
+  }
+
+  // Detalhamentos só carregam quando a pessoa rola até eles (economiza ~6 chamadas por site).
+  function watchBreakdowns() {
+    const el = $('breakdowns');
+    const want = () => {
+      if (state.breakdownsWanted) return;
+      state.breakdownsWanted = true;
+      if (state.mode === 'live' && !state.loading) loadLive(false);
+    };
+    if (!('IntersectionObserver' in window)) { want(); return; }
+    new IntersectionObserver((entries, obs) => {
+      if (entries.some((en) => en.isIntersecting)) { want(); obs.disconnect(); }
+    }, { rootMargin: '200px' }).observe(el);
   }
 
   const rangeKey = (r) => `${isoHour(r.start)}|${isoHour(r.end)}`;
@@ -630,6 +739,8 @@
     if (state.mode === 'live') {
       msg = state.loading
         ? `Atualizando ${state.base?.code || ''}… ${Math.round(state.progress * 100)}%`
+        : state.rateLimited
+        ? `Aguardando o limite da API · ${n} site${n === 1 ? '' : 's'}${when ? ` · dados de ${when}` : ''}`
         : `${n} site${n === 1 ? '' : 's'} · conta ${state.base?.code || ''}${when ? ` · atualizado às ${when}` : ''}`;
     } else if (state.mode === 'demo') {
       msg = 'Dados fictícios para conhecer o painel';
@@ -662,6 +773,10 @@
     }
     for (const code of state.newSites) add(`new:${code}`, 'info', `<span class="icon">＋</span>Site novo encontrado na conta: <strong>${esc(code)}</strong>. Ele já entrou no painel.`);
     for (const code of state.removedSites) add(`rm:${code}`, 'warn', `O site <strong>${esc(code)}</strong> não aparece mais na conta.`);
+    if (state.rateLimited && state.mode === 'live') {
+      const sec = rateWaitSec();
+      add('rate', 'warn', `<strong>Limite de uso da API do GoatCounter atingido.</strong> Ele soma todos os aparelhos da sua internet (cerca de 500 chamadas a cada poucos minutos). ${state.sites.some((s) => s.data) ? 'Mostrando os últimos dados salvos. ' : ''}${sec ? `O painel tenta de novo sozinho em ${esc(waitText(sec))}.` : 'Tentando de novo…'}`);
+    }
     for (const e of state.errors) add(`err:${e}`, 'error', esc(e));
 
     if (state.mode !== 'none' && !state.loading) {
@@ -1353,13 +1468,23 @@
     btn.disabled = true;
     btn.textContent = 'Verificando a chave…';
     try {
-      await new GoatApi(token).get(`${base.origin}/api/v0/sites`);
+      let validated = true;
+      try {
+        const data = await new GoatApi(token).get(`${base.origin}/api/v0/sites`);
+        prefetchedSites = { origin: base.origin, data, at: Date.now() };
+      } catch (e) {
+        // Limite da API estourado: não dá para conferir a chave agora, mas dá para salvar.
+        // Se a chave estiver errada, o painel avisa (401) e volta para esta tela.
+        if (e.status !== 429) throw e;
+        validated = false;
+      }
       btn.textContent = 'Cifrando…';
       await vaultSave(user, pass, { token, base: base.input });
       try { localStorage.setItem(KEY.base, base.input); } catch { /* ignora */ }
       legacyToken = '';
       failedTries = 0;
       startLive(base, token);
+      if (!validated) toast(`Chave salva sem conferir: a API do GoatCounter está no limite de uso. O painel carrega sozinho em ${waitText(rateWaitSec())}.`, null, 9000);
     } catch (e) {
       loginMessage('error', e instanceof ApiError ? friendlyApiError(e) : `Não foi possível salvar: ${e.message}.`);
     } finally {
@@ -1545,7 +1670,7 @@
     $('autoRefresh').value = String(min);
     if (!min) return;
     autoTimer = setInterval(() => {
-      if (!document.hidden && state.mode === 'live' && !state.loading && navigator.onLine) loadLive(true);
+      if (!document.hidden && state.mode === 'live' && !state.loading && navigator.onLine) loadLive(false); // usa o cache de 15 min
     }, min * 60 * 1000);
   }
 
@@ -1635,8 +1760,10 @@
     $('loginDemo').addEventListener('click', startDemo);
     document.querySelectorAll('[data-toggle-pass]').forEach((b) => b.addEventListener('click', () => {
       const i = $(b.dataset.togglePass);
-      i.type = i.type === 'password' ? 'text' : 'password';
-      b.textContent = i.type === 'password' ? 'ver' : 'ocultar';
+      let hidden;
+      if (i.id === 'loginToken') hidden = i.classList.toggle('masked'); // chave: texto mascarado
+      else { i.type = i.type === 'password' ? 'text' : 'password'; hidden = i.type === 'password'; }
+      b.textContent = hidden ? 'ver' : 'ocultar';
     }));
     $('forgetBtn').addEventListener('click', () => $('forgetConfirm').classList.remove('hidden'));
     $('forgetNo').addEventListener('click', () => $('forgetConfirm').classList.add('hidden'));
@@ -1791,6 +1918,7 @@
     applyTheme(document.documentElement.getAttribute('data-theme'));
     syncPeriodUi();
     setupPwa();
+    watchBreakdowns();
 
     takeLegacyToken();
     renderAll();
