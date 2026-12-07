@@ -237,7 +237,10 @@
           <h2 class="card-title">Sites da conta</h2>
           <p class="card-sub">Toque em um site para filtrar o painel.<span class="desk-only"> Clique no título da coluna para ordenar.</span></p>
         </div>
-        <span class="card-sub" id="sitesCount"></span>
+        <div class="sites-head-side">
+          <span class="card-sub" id="sitesCount"></span>
+          <label class="check"><input id="activeOnlyToggle" type="checkbox" checked /> Só apps com movimento</label>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="data" id="sitesTable">
@@ -381,6 +384,7 @@
 
       <section class="set-group">
         <h3>Sites</h3>
+        <label class="check"><input id="activeOnlySetting" type="checkbox" checked /> Mostrar só os apps com visitas ou eventos no período</label>
         <button type="button" class="btn" data-action="sites">Renomear ou ocultar sites…</button>
       </section>
 

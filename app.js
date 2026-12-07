@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.6.0';
+  const APP_VERSION = '2.6.1';
   const THEMES = [
     { id: 'meia-noite', label: 'Tema: Meia-noite', name: 'Meia-noite', desc: 'escuro azulado', sw: ['#0b1120', '#121a2b', '#4da3ff'] },
     { id: 'grafite', label: 'Tema: Grafite', name: 'Grafite', desc: 'escuro neutro', sw: ['#0b0b0b', '#191919', '#2fcf8f'] },
@@ -176,6 +176,7 @@
       customEnd: savedPrefs.customEnd || '',
       metric: savedPrefs.metric || 'total',
       compare: savedPrefs.compare ?? true,
+      activeOnly: savedPrefs.activeOnly ?? true, // só apps com registros no período
       staleMin: STALE_OPTIONS.some((o) => o.min === savedPrefs.staleMin) ? savedPrefs.staleMin : DEFAULT_STALE_MIN,
       keepMin: KEEP_OPTIONS.some((o) => o.min === savedPrefs.keepMin) ? savedPrefs.keepMin : DEFAULT_KEEP_MIN,
     },
@@ -821,7 +822,15 @@
   const isHidden = (code) => Boolean(state.sitePrefs[code]?.hidden);
   const siteName = (s) => state.sitePrefs[s.code]?.alias || s.code;
   const visibleSites = () => state.sites.filter((s) => !isHidden(s.code));
-  const scopeSites = () => visibleSites().filter((s) => state.site === 'ALL' || s.code === state.site);
+  // Teve movimento no período? Sem dados ainda (carregando) ou com erro conta como sim, para não sumir à toa.
+  const hasActivity = (s) => !s.data || Boolean(s.error) || s.data.total > 0;
+  // Sites mostrados no painel: os visíveis, menos os parados quando "só apps com movimento" está ligado.
+  // O site escolhido no seletor fica sempre, para a tela não esvaziar de repente.
+  // A busca na API continua usando visibleSites(), para um app parado voltar quando tiver movimento.
+  const shownSites = () => (state.prefs.activeOnly
+    ? visibleSites().filter((s) => s.code === state.site || hasActivity(s))
+    : visibleSites());
+  const scopeSites = () => shownSites().filter((s) => state.site === 'ALL' || s.code === state.site);
 
   /* ------------------------------------------------------------------------
      Renderização
@@ -882,7 +891,7 @@
 
   function renderSiteSelect() {
     const sel = $('siteSelect');
-    const sites = visibleSites();
+    const sites = shownSites();
     if (state.site !== 'ALL' && !sites.some((s) => s.code === state.site)) state.site = 'ALL';
     sel.innerHTML = `<option value="ALL">Todos os sites (${sites.length})</option>${sites
       .slice()
@@ -1163,12 +1172,19 @@
   function renderSitesTable() {
     const body = $('sitesBody');
     const range = currentRange();
-    const sites = visibleSites();
-    const hiddenCount = state.sites.length - sites.length;
-    $('sitesCount').textContent = `${sites.length} site${sites.length === 1 ? '' : 's'}${hiddenCount ? ` · ${hiddenCount} oculto${hiddenCount === 1 ? '' : 's'}` : ''}`;
+    const sites = shownSites();
+    const hiddenCount = state.sites.length - visibleSites().length;
+    const idleCount = visibleSites().length - sites.length;
+    $('sitesCount').textContent = `${sites.length} site${sites.length === 1 ? '' : 's'}`
+      + `${idleCount ? ` · ${idleCount} sem movimento` : ''}`
+      + `${hiddenCount ? ` · ${hiddenCount} oculto${hiddenCount === 1 ? '' : 's'}` : ''}`;
+    $('activeOnlyToggle').checked = Boolean(state.prefs.activeOnly);
 
     if (!sites.length) {
-      body.innerHTML = `<tr><td colspan="8" class="empty">${state.loading ? 'Procurando os sites da conta…' : 'Nenhum site para mostrar.'}</td></tr>`;
+      const msg = state.loading ? 'Procurando os sites da conta…'
+        : idleCount ? 'Nenhum app teve movimento neste período. Desmarque “Só apps com movimento” para ver todos.'
+        : 'Nenhum site para mostrar.';
+      body.innerHTML = `<tr><td colspan="8" class="empty">${msg}</td></tr>`;
       return;
     }
 
@@ -2003,6 +2019,8 @@
     $('customStart').value = state.prefs.customStart || '';
     $('customEnd').value = state.prefs.customEnd || '';
     $('compareToggle').checked = Boolean(state.prefs.compare);
+    $('activeOnlyToggle').checked = Boolean(state.prefs.activeOnly);
+    $('activeOnlySetting').checked = Boolean(state.prefs.activeOnly);
   }
 
   function periodChanged() {
@@ -2165,6 +2183,15 @@
     });
     $('siteSelect').addEventListener('change', (e) => { state.site = e.target.value; state.pathLimit = pageSize(); renderAll(); });
     $('compareToggle').addEventListener('change', (e) => { state.prefs.compare = e.target.checked; savePrefs(); renderTimeline(); });
+    for (const id of ['activeOnlyToggle', 'activeOnlySetting']) {
+      $(id).addEventListener('change', (e) => {
+        state.prefs.activeOnly = e.target.checked;
+        $('activeOnlyToggle').checked = e.target.checked;
+        $('activeOnlySetting').checked = e.target.checked;
+        savePrefs();
+        renderAll();
+      });
+    }
     document.querySelectorAll('#metricSeg button').forEach((b) => b.addEventListener('click', () => {
       state.prefs.metric = b.dataset.metric;
       savePrefs();
