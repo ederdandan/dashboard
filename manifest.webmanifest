@@ -1,6 +1,6 @@
 {
   "name": "GoatCounter Hub",
-  "short_name": "GC Hub",
+  "short_name": "Dash Hub",
   "description": "Painel multi-sites para as métricas do GoatCounter.",
   "id": "./",
   "start_url": "./",
